@@ -15,11 +15,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/sorcnr/opencode-teamwork-v2.git"
+    "url": "git+https://github.com/n0namer/opencode-teamwork-v2.git"
   },
-  "homepage": "https://github.com/sorcnr/opencode-teamwork-v2#readme",
+  "homepage": "https://github.com/n0namer/opencode-teamwork-v2#readme",
   "bugs": {
-    "url": "https://github.com/sorcnr/opencode-teamwork-v2/issues"
+    "url": "https://github.com/n0namer/opencode-teamwork-v2/issues"
   },
   "type": "module",
   "exports": {
