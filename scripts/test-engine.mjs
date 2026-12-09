@@ -1,4 +1,4 @@
-import { registerTeamworkTools, registerTeamworkHooks } from "../plugins/opencode-teamwork/tools.ts"
+import { registerTeamworkTools, registerTeamworkHooks, describeRun } from "../plugins/opencode-teamwork/tools.ts"
 import { listTeamworkRuns, inspectTeamworkRun, pruneTeamworkWorktrees } from "../lib/runs.mjs"
 import { currentModels, readRawModelMap, writeModelMap, installAgents, DEFAULT_MODELS } from "../lib/team.mjs"
 import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs"
@@ -126,6 +126,14 @@ try {
     ],
   })
   assert(planRes.content.includes("Planned 2 task(s)"), "Plan should create 2 tasks")
+  const phaseStateFile = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json")
+  const phaseState = JSON.parse(readFileSync(phaseStateFile, "utf8"))
+  const originalPhase = phaseState.phase
+  phaseState.phase = "BLOCKED_BY_SECURITY"
+  writeFileSync(phaseStateFile, JSON.stringify(phaseState, null, 2))
+  assert(describeRun(testDir).includes("phase BLOCKED_BY_SECURITY"), "run status must preserve the actual security-blocked phase")
+  phaseState.phase = originalPhase
+  writeFileSync(phaseStateFile, JSON.stringify(phaseState, null, 2))
 
   // Log a known pitfall for T1
   await registeredTools.pitfall.execute({

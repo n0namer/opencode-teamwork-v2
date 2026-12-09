@@ -603,7 +603,7 @@ function resolveWorktreesBase(root: string, configured?: string): { base?: strin
   } catch { return { error: "refused: TEAMWORK_WORKTREES_DIR is not resolvable" } }
   return { base }
 }
-const PHASES = new Set(["LOAD_SPEC", "WORKTREE_INIT", "DAG_BUILD", "DISPATCH", "TASK_AUDIT", "TASK_MERGE", "SECURITY_AUDIT", "FINAL_MERGE", "MERGE", "PRESENT_PARTIAL", "DONE"])
+const PHASES = new Set(["LOAD_SPEC", "WORKTREE_INIT", "DAG_BUILD", "DISPATCH", "TASK_AUDIT", "TASK_MERGE", "BLOCKED_BY_SECURITY", "SECURITY_AUDIT", "FINAL_MERGE", "MERGE", "PRESENT_PARTIAL", "DONE"])
 
 // Per-agent read-only policy, enforced in code. Keys are agent ids; values are
 // the actions that agent may NOT perform. Anything not listed keeps its

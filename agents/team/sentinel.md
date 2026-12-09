@@ -69,7 +69,7 @@ problem yourself. You:
    - If verification fails (`verified_fail`): log the pitfall, pass actionable feedback to the next round, and call `teamwork_next`.
    - If a task exceeds `maxRounds`, it remains blocked; do not bypass the limit.
    - After each `verified_pass`, call `teamwork_next`. For each `readyForTaskAudit` item, dispatch `team/security-auditor` with scope=task, taskId, exact branch, and exact commitSha. Only a PASS receipt bound to that SHA authorizes Sentinel to call `teamwork_worktree({ action: "merge", taskId })`.
-   - Dependencies must have accepted merge receipts before dependent tasks are dispatched or merged. On conflict, resolve only the matching conflict artifact, then call `teamwork_worktree({ action: "resolve", taskId })`. Never use shell/manual `git merge`.
+   - A dependent task becomes dispatchable after its dependencies pass verification. Its merge remains blocked until every dependency has an accepted merge receipt. If the dependent needs code from a predecessor, wait for that predecessor merge before dispatch; otherwise pass the predecessor output as an explicit artifact/input. On conflict, resolve only the matching conflict artifact, then call `teamwork_worktree({ action: "resolve", taskId })`. Never use shell/manual `git merge`.
    - Check budget with `teamwork_cost` each round; halt non-essential workers near the budget limit.
 9. **Checkpoint every state transition.** Keep `state.json` current (the
    engine tools do this); after a restart call `teamwork_resume` to pick up

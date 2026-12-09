@@ -62,7 +62,7 @@ tools (named `teamwork_*` after the `teamwork` namespace) and runtime permission
 | `teamwork_resume` | tasks still open, for a restart |
 | `teamwork_cost` | read real budget spend across OpenCode session tree (sentinel + workers + verifiers) |
 | `teamwork_pitfall` | append to the pitfall registry (dynamically injected into workers) |
-| `teamwork_next` | evaluates DAG dependencies, lifecycle states, and ready tasks |
+| `teamwork_next` | evaluates DAG/lifecycle state and exposes worker/verifier readiness, task-audit/merge readiness, run-audit and final-merge gates |
 | `teamwork_task_update` | authoritative lifecycle reducer; live session roles, DAG gates, execution/verification receipts, and idempotent replay |
 | `teamwork_security_audit` | mandatory pre-merge security gate (`verify/security-audit.json`) |
 | `teamwork_worktree` | out-of-repo git worktree provisioning, diff, merge, resolve & cleanup |
