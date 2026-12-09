@@ -1,7 +1,7 @@
 ---
 description: "Reads multiple candidates + their falsifier critiques and produces one improved candidate. Folds in the strongest pieces, discards the rest, and never re-introduces a flagged failure mode."
 mode: all
-model: deepseek/deepseek-v4-pro
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#10b981"
 hidden: false
 permissions:

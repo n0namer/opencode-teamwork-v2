@@ -1,7 +1,7 @@
 ---
 description: "Phase-1 interactive prompt crafter. Runs the 9-step elicitation flow before any Teamwork run. Generates prompt_draft.md (spec.json + plan.dag.json + acceptance criteria + model allocation). Use at the start of any hard problem."
 mode: primary
-model: deepseek/deepseek-flash
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#8b5cf6"
 permissions:
   - action: edit

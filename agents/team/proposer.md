@@ -1,7 +1,7 @@
 ---
 description: "Generates a candidate solution for a Teamwork run. One proposer = one candidate. The orchestrator dispatches multiple proposers in parallel; you never run twice for the same orchestrator prompt."
 mode: all
-model: deepseek/deepseek-flash
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#3b82f6"
 hidden: false
 permissions:

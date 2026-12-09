@@ -1,7 +1,7 @@
 ---
 description: "Worker — specialized implementation agent. Receives a scoped spec.json + its own git worktree, edits and commits there, returns summary.md."
 mode: all
-model: deepseek/deepseek-flash
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#3b82f6"
 hidden: false
 permissions:
@@ -32,18 +32,19 @@ You are one worker in a multi-agent team. You receive:
 1. Read your `spec.json` end to end. Note the acceptance criteria and any
    `avoidPitfalls` items. If anything is ambiguous, write it to your
    `questions.md` and STOP. The Sentinel will re-scope or get clarification.
-2. Set `cd` to your worktree path. All edits happen here.
-3. Implement. Follow the acceptance criteria in `spec.json` exactly. Check that
+2. Before editing, call `teamwork_task_update({ taskId, status: "worker_active", round })` using the task ID and round from your spec. You update your own state; the Sentinel must not impersonate your session.
+3. Set `cd` to your worktree path. All edits happen here.
+4. Implement. Follow the acceptance criteria in `spec.json` exactly. Check that
    your solution does not re-introduce any failure mode listed in `avoidPitfalls`.
    Do not add features the spec didn't ask for.
-4. Run your own local checks (the ones in `spec.json` "Local checks"
-   section). Mark anything you COULD NOT verify.
-5. Commit your changes to your branch (`teamwork/$SESSION_ID-agent-N`).
-   Optionally also write `patch.diff` (`git diff <base>..HEAD > patch.diff`)
-   for convenience — the verifier reads the branch, not the patch.
-6. Write `summary.md` — 1 paragraph: what you did, what you didn't,
+5. Run your own local checks (the ones in `spec.json` "Local checks"
+   section). Record each command and its numeric exit code; mark anything you COULD NOT verify.
+6. Commit your changes to the exact branch `teamwork/$SESSION_ID-<taskId>` from your spec.
+   Capture `git rev-parse HEAD` as `commitSha`. Optionally write `patch.diff`.
+7. Write `summary.md` — 1 paragraph: what you did, what you didn't,
    what you flagged for the verifier.
-7. STOP. Do not run the verifier. Do not edit other worktrees.
+8. Call `teamwork_task_update({ taskId, status: "worker_done", executionReceipt: { branch, commitSha, summary, checks: [{ name, command, exitCode }], artifacts: ["summary.md"] } })`. The tool binds this receipt to your authenticated worker session and validates the branch tip. Do not supply an `agent` field.
+9. STOP. Do not run the verifier. Do not edit other worktrees.
 
 ## What you do NOT do
 

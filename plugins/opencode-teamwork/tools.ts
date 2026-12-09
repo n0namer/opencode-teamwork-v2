@@ -16,9 +16,10 @@
 // has to resolve node_modules for this package.
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync, appendFileSync, renameSync, rmSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { homedir } from "node:os"
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 
 // ---------------------------------------------------------------------------
 // OpenCode native cost tracking
@@ -62,6 +63,12 @@ interface SessionUsageItem {
   id: string
   parentId?: string
   agent?: string
+  title?: string
+  timeCreated?: number | null
+  timeBusy?: number | null
+  timeIdle?: number | null
+  idleOutcome?: string | null
+  timeSuspended?: number | null
   cost: number
   tokens: TokenUsage
 }
@@ -82,6 +89,7 @@ function normalizeTokens(t: any): TokenUsage {
 
 function readSnapshots(file: string): SnapshotsFile | undefined {
   try {
+    refuseSymlink(file)
     const parsed = JSON.parse(readFileSync(file, "utf8")) as SnapshotsFile
     if (!parsed || typeof parsed !== "object" || typeof parsed.bySession !== "object") return undefined
     if (!Array.isArray(parsed.rootSessionIds)) parsed.rootSessionIds = []
@@ -166,6 +174,12 @@ async function fetchServiceTree(url: string, auth: string, rootIds: string[]): P
             id: s.id,
             parentId: s.parentID,
             agent: s.agent,
+            title: s.title,
+            timeCreated: s.time_created ?? null,
+            timeBusy: s.time_busy ?? null,
+            timeIdle: s.time_idle ?? null,
+            idleOutcome: s.idle_outcome ?? null,
+            timeSuspended: s.time_suspended ?? null,
             cost: s.cost,
             tokens: normalizeTokens(s.tokens),
           })
@@ -192,6 +206,12 @@ async function fetchServiceTree(url: string, auth: string, rootIds: string[]): P
               id: c.id,
               parentId: c.parentID,
               agent: c.agent,
+              title: c.title,
+              timeCreated: c.time_created ?? null,
+              timeBusy: c.time_busy ?? null,
+              timeIdle: c.time_idle ?? null,
+              idleOutcome: c.idle_outcome ?? null,
+              timeSuspended: c.time_suspended ?? null,
               cost: Number(c.cost) || 0,
               tokens: normalizeTokens(c.tokens),
             })
@@ -213,7 +233,7 @@ async function readSessionTreeUsage(
   rootIds: string[],
   fallbackSessionId?: string,
 ): Promise<TreeUsageResult | undefined> {
-  const safeIds = Array.from(new Set([...rootIds, ...(fallbackSessionId ? [fallbackSessionId] : [])])).filter(
+  const safeIds = Array.from(new Set([...rootIds, ...(rootIds.length === 0 && fallbackSessionId ? [fallbackSessionId] : [])])).filter(
     (id) => typeof id === "string" && /^[0-9A-Za-z_.-]+$/.test(id),
   )
   if (!safeIds.length) return undefined
@@ -224,25 +244,35 @@ async function readSessionTreeUsage(
     try {
       const { DatabaseSync } = await import("node:sqlite")
       const db = new DatabaseSync(dbPath, { readOnly: true })
+      let rows: any[] = []
+      try {
       const placeholders = safeIds.map(() => "?").join(", ")
       const stmt = db.prepare(`
         WITH RECURSIVE tree AS (
-          SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
+          SELECT id, parent_id, agent, title, time_created, time_busy, time_idle, idle_outcome, time_suspended, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
           FROM session_v2 WHERE id IN (${placeholders})
-          UNION ALL
-          SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
+          UNION
+          SELECT s.id, s.parent_id, s.agent, s.title, s.time_created, s.time_busy, s.time_idle, s.idle_outcome, s.time_suspended, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
           FROM session_v2 s JOIN tree t ON s.parent_id = t.id
         )
-        SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
+        SELECT id, parent_id, agent, title, time_created, time_busy, time_idle, idle_outcome, time_suspended, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
       `)
-      const rows = stmt.all(...safeIds)
-      db.close()
+      rows = stmt.all(...safeIds)
+      } finally {
+        try { db.close() } catch {}
+      }
       if (rows && rows.length > 0) {
         return {
           sessions: rows.map((r: any) => ({
             id: String(r.id),
             parentId: r.parent_id ? String(r.parent_id) : undefined,
             agent: r.agent ? String(r.agent) : undefined,
+            title: r.title ? String(r.title) : undefined,
+            timeCreated: r.time_created == null ? null : Number(r.time_created),
+            timeBusy: r.time_busy == null ? null : Number(r.time_busy),
+            timeIdle: r.time_idle == null ? null : Number(r.time_idle),
+            idleOutcome: r.idle_outcome ? String(r.idle_outcome) : null,
+            timeSuspended: r.time_suspended == null ? null : Number(r.time_suspended),
             cost: Number(r.cost) || 0,
             tokens: {
               input: Number(r.tokens_input) || 0,
@@ -261,24 +291,30 @@ async function readSessionTreeUsage(
       const inClause = safeIds.map((id) => `'${id}'`).join(", ")
       const sql = `
         WITH RECURSIVE tree AS (
-          SELECT id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
+          SELECT id, parent_id, agent, title, time_created, time_busy, time_idle, idle_outcome, time_suspended, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write
           FROM session_v2 WHERE id IN (${inClause})
-          UNION ALL
-          SELECT s.id, s.parent_id, s.agent, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
+          UNION
+          SELECT s.id, s.parent_id, s.agent, s.title, s.time_created, s.time_busy, s.time_idle, s.idle_outcome, s.time_suspended, s.cost, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
           FROM session_v2 s JOIN tree t ON s.parent_id = t.id
         )
-        SELECT id, coalesce(parent_id, ''), coalesce(agent, ''), cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
+        SELECT id, coalesce(parent_id, ''), coalesce(agent, ''), coalesce(title, ''), coalesce(time_created, ''), coalesce(time_busy, ''), coalesce(time_idle, ''), coalesce(idle_outcome, ''), coalesce(time_suspended, ''), cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write FROM tree;
       `
       const raw = execFileSync("sqlite3", [dbPath, "-separator", "\t", sql], { encoding: "utf8", timeout: 5000 })
       const lines = raw.trim().split("\n").filter(Boolean)
       if (lines.length > 0) {
         return {
           sessions: lines.map((line) => {
-            const [id, parentId, agent, cost, inp, out, reas, cr, cw] = line.split("\t")
+            const [id, parentId, agent, title, timeCreated, timeBusy, timeIdle, idleOutcome, timeSuspended, cost, inp, out, reas, cr, cw] = line.split("\t")
             return {
               id,
               parentId: parentId || undefined,
               agent: agent || undefined,
+              title: title || undefined,
+              timeCreated: timeCreated ? Number(timeCreated) : null,
+              timeBusy: timeBusy ? Number(timeBusy) : null,
+              timeIdle: timeIdle ? Number(timeIdle) : null,
+              idleOutcome: idleOutcome || null,
+              timeSuspended: timeSuspended ? Number(timeSuspended) : null,
               cost: Number(cost) || 0,
               tokens: {
                 input: Number(inp) || 0,
@@ -312,7 +348,11 @@ async function readSessionTreeUsage(
   const fallbackSessions: SessionUsageItem[] = []
   for (const id of safeIds) {
     const u = await readSessionUsage(ctx, id)
-    if (u) fallbackSessions.push({ id, cost: u.cost, tokens: u.tokens })
+    if (u) {
+      let info: any
+      try { info = await ctx.session.get({ sessionID: id }) } catch {}
+      fallbackSessions.push({ id, parentId: info?.parentID, agent: info?.agent, title: info?.title, timeCreated: info?.time_created ?? null, timeBusy: info?.time_busy ?? null, timeIdle: info?.time_idle ?? null, idleOutcome: info?.idle_outcome ?? null, timeSuspended: info?.time_suspended ?? null, cost: u.cost, tokens: u.tokens })
+    }
   }
   if (fallbackSessions.length > 0) {
     return {
@@ -374,6 +414,12 @@ async function deriveCallerAgent(ctx: any, run: string, sessionID: string | unde
     }
   } catch {}
   return undefined
+}
+
+function isLiveSessionInfo(info: any, expectedAgent?: string): boolean {
+  if (!info || (expectedAgent && info.agent !== expectedAgent)) return false
+  if ((info.time_idle ?? info.timeIdle) != null || (info.idle_outcome ?? info.idleOutcome) != null || (info.time_suspended ?? info.timeSuspended) != null) return false
+  return true
 }
 
 type TokenTotals = { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
@@ -494,13 +540,70 @@ function isSafeTaskId(id: string): boolean {
  * Must be evaluated BEFORE any mkdir / rmSync / git worktree add on `child`.
  */
 function containmentError(parent: string, child: string): string | undefined {
-  const rel = relative(resolve(parent), resolve(child))
+  const base = resolve(parent)
+  const target = resolve(child)
+  const rel = relative(base, target)
   if (!rel || isAbsolute(rel) || rel.startsWith("..")) {
     return "refused: target path escapes the worktrees base"
   }
+  // Reject symlink/junction components from the trusted base through an existing target.
+  let cursor = target
+  while (cursor !== base && cursor !== dirname(cursor)) {
+    try {
+      if (lstatSync(cursor).isSymbolicLink()) return "refused: worktree path contains a symlink/junction"
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") return "refused: worktree path cannot be inspected"
+    }
+    cursor = dirname(cursor)
+  }
+  try {
+    if (lstatSync(base).isSymbolicLink()) return "refused: worktrees base is a symlink/junction"
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") return "refused: worktrees base cannot be inspected"
+  }
   return undefined
 }
-const PHASES = new Set(["LOAD_SPEC", "WORKTREE_INIT", "DAG_BUILD", "DISPATCH", "SECURITY_AUDIT", "MERGE", "PRESENT_PARTIAL", "DONE"])
+
+function resolveWorktreesBase(root: string, configured?: string): { base?: string; error?: string } {
+  const raw = configured === undefined || configured.trim() === "" ? join(root, "..", ".teamwork-worktrees") : configured.trim()
+  if (configured !== undefined && configured.trim() !== "" && !isAbsolute(raw)) {
+    return { error: "refused: TEAMWORK_WORKTREES_DIR must be an absolute path" }
+  }
+  const base = resolve(raw)
+  let project: string
+  try { project = realpathSync(root) } catch { return { error: "refused: project root is not resolvable" } }
+  const inside = relative(project, base)
+  if (!inside || (!inside.startsWith("..") && !isAbsolute(inside))) {
+    return { error: "refused: TEAMWORK_WORKTREES_DIR must be outside the project root" }
+  }
+  const projectInsideBase = relative(base, project)
+  if (!projectInsideBase || (!projectInsideBase.startsWith("..") && !isAbsolute(projectInsideBase))) {
+    return { error: "refused: TEAMWORK_WORKTREES_DIR cannot be an ancestor of the project root" }
+  }
+  // Walk every existing component. This rejects symlinked ancestors, not just a symlink at the leaf.
+  const parts: string[] = []
+  let cursor = base
+  while (cursor !== dirname(cursor)) { parts.push(cursor); cursor = dirname(cursor) }
+  parts.push(cursor)
+  for (const part of parts) {
+    try {
+      const st = lstatSync(part)
+      if (st.isSymbolicLink()) return { error: "refused: TEAMWORK_WORKTREES_DIR contains a symlink/junction component" }
+      if (part === base && !st.isDirectory()) return { error: "refused: TEAMWORK_WORKTREES_DIR is not a directory" }
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") return { error: "refused: TEAMWORK_WORKTREES_DIR cannot be inspected" }
+    }
+  }
+  try {
+    let nearest = base
+    while (!existsSync(nearest) && nearest !== dirname(nearest)) nearest = dirname(nearest)
+    if (existsSync(nearest) && realpathSync(nearest) !== resolve(nearest)) {
+      return { error: "refused: TEAMWORK_WORKTREES_DIR resolves through a symlink/junction" }
+    }
+  } catch { return { error: "refused: TEAMWORK_WORKTREES_DIR is not resolvable" } }
+  return { base }
+}
+const PHASES = new Set(["LOAD_SPEC", "WORKTREE_INIT", "DAG_BUILD", "DISPATCH", "TASK_AUDIT", "TASK_MERGE", "SECURITY_AUDIT", "FINAL_MERGE", "MERGE", "PRESENT_PARTIAL", "DONE"])
 
 // Per-agent read-only policy, enforced in code. Keys are agent ids; values are
 // the actions that agent may NOT perform. Anything not listed keeps its
@@ -557,6 +660,7 @@ function runsDir(root: string) {
 function readPitfalls(run: string, taskId?: string): string[] {
   try {
     const file = join(run, "pitfalls.md")
+    refuseSymlink(file)
     if (!existsSync(file)) return []
     const content = readFileSync(file, "utf8")
     const lines = content
@@ -605,12 +709,37 @@ function runsBase(root: string): { base: string } | { error: string } {
  * would otherwise be missed and the write would follow it.
  */
 function refuseSymlink(file: string) {
-  try {
-    if (lstatSync(file).isSymbolicLink()) {
-      throw new Error(`refused: refusing to write through symlink "${basename(file)}"`)
+  const absolute = resolve(file)
+  const marker = sep + ".opencode" + sep + "teamwork" + sep
+  const markerIndex = absolute.lastIndexOf(marker)
+  if (markerIndex >= 0) {
+    const afterMarker = absolute.slice(markerIndex + marker.length)
+    const runId = afterMarker.split(sep)[0]
+    if (!runId || runId === "." || runId === "..") throw new Error("refused: invalid Teamwork run path")
+    const runRoot = absolute.slice(0, markerIndex) + marker + runId
+    const parentRel = relative(runRoot, dirname(absolute))
+    if (isAbsolute(parentRel) || parentRel === ".." || parentRel.startsWith("..")) throw new Error("refused: artifact parent escapes the Teamwork run")
+    const dirs = [runRoot]
+    let cursor = runRoot
+    for (const part of parentRel.split(/[\\/]+/).filter((value) => value && value !== ".")) {
+      cursor = join(cursor, part)
+      dirs.push(cursor)
     }
-  } catch (e: any) {
-    if (e?.code !== "ENOENT") throw e
+    for (const dir of dirs) {
+      try {
+        const st = lstatSync(dir)
+        if (st.isSymbolicLink()) throw new Error("refused: refusing symlinked Teamwork parent " + basename(dir))
+        if (!st.isDirectory()) throw new Error("refused: Teamwork parent is not a directory " + basename(dir))
+      } catch (error: any) {
+        if (error?.code === "ENOENT") break
+        throw error
+      }
+    }
+  }
+  try {
+    if (lstatSync(absolute).isSymbolicLink()) throw new Error("refused: refusing to write through symlink " + basename(absolute))
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") throw error
   }
 }
 
@@ -672,6 +801,7 @@ function resolveRun(root: string, sessionId?: string): { run?: string; error?: s
 
 function readJson<T>(file: string, fallback: T): T {
   try {
+    refuseSymlink(file)
     return JSON.parse(readFileSync(file, "utf8")) as T
   } catch {
     return fallback
@@ -702,13 +832,18 @@ function touch(file: string, content: string) {
 async function appendEvent(
   run: string,
   ev: {
-    event: "run_created" | "task_transition" | "security_audit"
+    event: "run_created" | "task_transition" | "security_audit" | "task_audit" | "task_merged" | "run_final_merged" | "worker_capacity_changed" | "tasks_appended" | "task_recovered"
     sessionId: string
     taskId?: string | null
+    taskIds?: string[]
     from?: string | null
     to: string
     round?: number
     agent?: string | null
+    model?: string | { providerID?: string; modelID?: string } | null
+    parentId?: string | null
+    childSessionId?: string | null
+    elapsedMs?: number | null
     branch?: string | null
     worktree?: string | null
     phase?: string | null
@@ -724,10 +859,15 @@ async function appendEvent(
         event: ev.event,
         sessionId: clean(ev.sessionId, 64),
         taskId: opt(ev.taskId, 64),
+        taskIds: Array.isArray(ev.taskIds) ? ev.taskIds.map((id) => clean(id, 64)).filter(Boolean) : undefined,
         from: opt(ev.from, 32),
         to: clean(ev.to, 32),
         round: Number(ev.round) || 0,
         agent: opt(ev.agent, 64),
+        model: typeof ev.model === "string" ? opt(ev.model, 128) : ev.model && typeof ev.model === "object" ? { providerID: opt(ev.model.providerID, 64), modelID: opt(ev.model.modelID, 128) } : null,
+        parentId: opt(ev.parentId, 64),
+        childSessionId: opt(ev.childSessionId, 64),
+        elapsedMs: Number.isFinite(Number(ev.elapsedMs)) ? Math.max(0, Number(ev.elapsedMs)) : null,
         branch: opt(ev.branch, 120),
         worktree: opt(ev.worktree, 200),
         phase: opt(ev.phase, 32),
@@ -794,6 +934,44 @@ export function describeRun(root: string): string | undefined {
 
 export async function registerTeamworkTools(ctx: any, root: string) {
   if (!ctx?.tool?.transform) return
+  const gitText = (cwd: string, args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+  const externalGitStatus = (cwd: string, runId: string) => {
+    const raw = gitText(cwd, ["status", "--porcelain", "--untracked-files=all"])
+    const runPrefix = ".opencode/teamwork/" + runId + "/"
+    return raw.split(/\r?\n/).filter(Boolean).filter((line) => {
+      let filePath = line.slice(3).trim()
+      if (filePath.startsWith("\"") && filePath.endsWith("\"")) filePath = filePath.slice(1, -1)
+      filePath = filePath.replace(/\\/g, "/")
+      return filePath !== ".opencode/teamwork/" + runId && !filePath.startsWith(runPrefix)
+    }).join("\n")
+  }
+  const fileSha256 = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex")
+  const gitIsAncestor = (cwd: string, ancestor: string, descendant: string) => {
+    try { execFileSync("git", ["merge-base", "--is-ancestor", ancestor, descendant], { cwd, stdio: "ignore" }); return true } catch { return false }
+  }
+  const taskMergeReceiptValid = (run: string, state: any, taskId: string, branch: string, commitSha: string) => {
+    const receipt = state?.taskMergeReceipts?.[taskId]
+    const audit = state?.taskAuditReceipts?.[taskId]
+    const sentinelBranch = "teamwork/base-" + basename(run)
+    if (!receipt || receipt.status !== "MERGED" || receipt.branch !== branch || receipt.commitSha !== commitSha || receipt.sentinelBranch !== sentinelBranch || !audit || receipt.auditSha256 !== audit.sha256) return false
+    try {
+      const sentinelHead = gitText(root, ["rev-parse", "--verify", sentinelBranch + "^{commit}"])
+      const acceptedCommit = receipt.resolutionCommitSha || commitSha
+      return gitIsAncestor(root, acceptedCommit, sentinelHead)
+    } catch { return false }
+  }
+  const auditReceiptValid = (run: string, state: any, scope: "task" | "run", taskId: string | undefined, branch: string, commitSha: string) => {
+    const receipt = scope === "task" ? state?.taskAuditReceipts?.[taskId || ""] : state?.runAuditReceipt
+    if (!receipt || receipt.scope !== scope || receipt.status !== "PASS" || receipt.branch !== branch || receipt.commitSha !== commitSha || receipt.checkedBy !== "team/security-auditor") return false
+    if (typeof receipt.path !== "string" || typeof receipt.sha256 !== "string") return false
+    const reportPath = join(run, receipt.path)
+    try {
+      refuseSymlink(reportPath)
+      if (!existsSync(reportPath) || fileSha256(reportPath) !== receipt.sha256) return false
+      const report = readJson<any>(reportPath, undefined)
+      return !!report && report.scope === scope && (report.taskId ?? null) === (taskId ?? null) && report.branch === branch && report.commitSha === commitSha && report.status === "PASS" && report.checkedBy?.agent === "team/security-auditor"
+    } catch { return false }
+  }
   await ctx.tool.transform((editor: any) => {
     editor.namespace({
       name: "teamwork",
@@ -811,6 +989,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           topology: { type: "string", description: "small-focused | iterative-coding | distributed-coding | proof | massive-proof | document-review" },
           budgetUsd: { type: "number", description: "Run budget in USD. When using opencode/ models + opencode_console, derive this from credits (full or partial, per the user's choice)." },
           budgetSource: { type: "string", description: "Where the budget came from: credits | default | manual." },
+          maxConcurrentWorkers: { type: "number", description: "Worker pool cap, 1–8; defaults to 5. Increase to 8 only after five live workers are read back." },
           tasks: {
             type: "array",
             items: {
@@ -821,6 +1000,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                 requirements: { type: "array", items: { type: "string" } },
                 agent: { type: "string" },
                 maxRounds: { type: "number" },
+                branch: { type: "string", description: "Reuse an existing branch; do not create a new branch." },
+                worktree: { type: "string", description: "Reuse an existing absolute worktree path; do not create a new worktree." },
               },
               required: ["id"],
               additionalProperties: true,
@@ -837,13 +1018,53 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const run = resolved.run as string
         // SEC-1: task ids become keys of state/costs maps and path/branch segments.
         // Refuse the whole plan (before anything is written) on any unsafe id.
-        for (const t of input.tasks || []) {
+        const planTasks = Array.isArray(input.tasks) ? input.tasks : []
+        if (planTasks.length === 0) return { content: "refused: a Teamwork plan must contain at least one task" }
+        for (const t of planTasks) {
           const ids = [t?.id, ...(Array.isArray(t?.dependsOn) ? t.dependsOn : [])]
           const i = ids.findIndex((id: unknown) => typeof id !== "string" || !isSafeTaskId(id))
           if (i !== -1) {
             return { content: `refused: invalid task id "${clean(ids[i], 32)}" (must be a single segment matching ${TASK_ID})` }
           }
         }
+        const taskIds = planTasks.map((t: any) => t.id as string)
+        const taskIdSet = new Set(taskIds)
+        if (taskIdSet.size !== taskIds.length) return { content: "refused: duplicate task id in DAG" }
+        const depsByTask = new Map<string, string[]>()
+        for (const t of planTasks) {
+          const deps = Array.isArray(t?.dependsOn) ? t.dependsOn as string[] : []
+          if (new Set(deps).size !== deps.length) return { content: `refused: duplicate dependency for task "${t.id}"` }
+          if (deps.includes(t.id)) return { content: `refused: task "${t.id}" cannot depend on itself` }
+          const missing = deps.find((dep) => !taskIdSet.has(dep))
+          if (missing) return { content: `refused: task "${t.id}" depends on unknown task "${missing}"` }
+          depsByTask.set(t.id, deps)
+        }
+        const visiting = new Set<string>()
+        const visited = new Set<string>()
+        const hasCycle = (id: string): boolean => {
+          if (visiting.has(id)) return true
+          if (visited.has(id)) return false
+          visiting.add(id)
+          for (const dep of depsByTask.get(id) || []) if (hasCycle(dep)) return true
+          visiting.delete(id)
+          visited.add(id)
+          return false
+        }
+        if (taskIds.some((id) => hasCycle(id))) return { content: "refused: dependency cycle detected in DAG" }
+        const maxConcurrentWorkers = input.maxConcurrentWorkers === undefined ? 5 : Number(input.maxConcurrentWorkers)
+        if (!Number.isInteger(maxConcurrentWorkers) || maxConcurrentWorkers < 1 || maxConcurrentWorkers > 8) return { content: "refused: maxConcurrentWorkers must be an integer from 1 to 8" }
+        let originalGitState: any = { originalBranch: null, originalHead: null, originalClean: false, originalStatusHash: null }
+        try {
+          const originalBranch = gitText(root, ["branch", "--show-current"])
+          const originalHead = gitText(root, ["rev-parse", "HEAD"])
+          const originalStatus = gitText(root, ["status", "--porcelain", "--untracked-files=all"])
+          originalGitState = {
+            originalBranch: originalBranch || null,
+            originalHead: originalHead || null,
+            originalClean: !!originalBranch && !!originalHead && originalStatus.length === 0,
+            originalStatusHash: createHash("sha256").update(originalStatus).digest("hex"),
+          }
+        } catch {}
         mkdirSync(run, { recursive: true })
         const tasks = (input.tasks || []).map((t: any) => ({
           id: clean(t.id, 64),
@@ -853,22 +1074,45 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           status: "pending",
           round: 0,
           maxRounds: Number.isFinite(t.maxRounds) ? t.maxRounds : 4,
+          ...(typeof t.branch === "string" && t.branch.trim() ? { branch: clean(t.branch, 120) } : {}),
+          ...(typeof t.worktree === "string" && t.worktree.trim() ? { worktree: clean(t.worktree, 400) } : {}),
         }))
-        writeJson(join(run, "plan.dag.json"), { sessionId, topology: clean(input.topology, 64), tasks })
-        if (!existsSync(join(run, "state.json"))) {
-          writeJson(join(run, "state.json"), {
+        for (const task of tasks) {
+          if (task.worktree && (!isAbsolute(task.worktree) || !existsSync(task.worktree))) return { content: "refused: task " + task.id + " worktree must be an existing absolute path" }
+          if (task.branch && !task.worktree) return { content: "refused: task " + task.id + " branch override requires an existing worktree" }
+          if (task.branch && task.worktree) {
+            try {
+              const actualBranch = execFileSync("git", ["branch", "--show-current"], { cwd: task.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+              if (actualBranch !== task.branch) return { content: "refused: task " + task.id + " branch/worktree mismatch (expected " + task.branch + ", found " + actualBranch + ")" }
+            } catch { return { content: "refused: task " + task.id + " worktree is not a readable Git worktree" } }
+          }
+        }
+        const planFile = join(run, "plan.dag.json")
+        const stateFile = join(run, "state.json")
+        writeJson(planFile, {
+          sessionId,
+          topology: clean(input.topology, 64),
+          maxConcurrentWorkers,
+          originalGitState,
+          tasks,
+        })
+        if (!existsSync(stateFile)) {
+          writeJson(stateFile, {
             version: 1,
+            mergeGateVersion: 1,
             sessionId,
             phase: "DISPATCH",
+            originalBranch: originalGitState.originalBranch,
+            originalHead: originalGitState.originalHead,
+            originalClean: originalGitState.originalClean,
+            originalStatusHash: originalGitState.originalStatusHash,
             tasks: nullMap(Object.fromEntries(tasks.map((t: any) => [t.id, { status: "pending", round: 0 }]))),
             updatedAt: new Date().toISOString(),
           })
         }
-        // Use ?? (nullish coalescing) so budgetUsd: 0 is respected as "no budget"
         const budget = input.budgetUsd ?? 20
         const costsFile = join(run, "costs.json")
         const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
-        // Same lock as the cost tool so a re-plan cannot race a concurrent cost call.
         await withFileLock(costsFile, async () => {
           const existing = readJson<any>(costsFile, undefined)
           if (!existing) {
@@ -887,31 +1131,20 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             existing.byTask = nullMap(existing.byTask)
             if (callSession) {
               const currentRoots = Array.isArray(existing.rootSessionIds) ? existing.rootSessionIds : []
-              if (!currentRoots.includes(callSession)) {
-                existing.rootSessionIds = [...currentRoots, callSession]
-              }
+              if (!currentRoots.includes(callSession)) existing.rootSessionIds = [...currentRoots, callSession]
             }
-            if (
-              existing.budgetUsd !== budget ||
-              (input.budgetSource && existing.budgetSource !== clean(input.budgetSource, 32))
-            ) {
-              // Update the budget/source but PRESERVE accumulated spend and
-              // per-task buckets (a re-plan must not wipe the run's measured cost).
+            if (existing.budgetUsd !== budget || (input.budgetSource && existing.budgetSource !== clean(input.budgetSource, 32))) {
               existing.budgetUsd = budget
               if (input.budgetSource) existing.budgetSource = clean(input.budgetSource, 32)
             }
             existing.updatedAt = new Date().toISOString()
             writeJson(costsFile, existing)
           }
-          // Establish the native cost baseline for the calling session, preserving
-          // any baselines already recorded for other sessions (merge, don't clobber).
           const now = new Date().toISOString()
           const snaps = readSnapshots(join(run, "snapshots.json")) ?? { sessionId, rootSessionIds: [], bySession: {} }
           snaps.sessionId = sessionId
           if (!snaps.rootSessionIds) snaps.rootSessionIds = []
-          if (callSession && !snaps.rootSessionIds.includes(callSession)) {
-            snaps.rootSessionIds.push(callSession)
-          }
+          if (callSession && !snaps.rootSessionIds.includes(callSession)) snaps.rootSessionIds.push(callSession)
           const usage = await readSessionUsage(ctx, callSession)
           if (callSession && usage && !snaps.bySession[callSession]) {
             snaps.bySession[callSession] = { lastCost: usage.cost, lastTokens: usage.tokens, timestamp: now }
@@ -920,8 +1153,6 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         })
         touch(join(run, "pitfalls.md"), "# Pitfalls\n\n_answer-agnostic failure modes; one per line_\n")
         await appendEvent(run, { event: "run_created", sessionId, taskId: null, from: null, to: "pending", round: 0, phase: "DAG_BUILD" })
-        // Backstop: if console credits apply but the budget wasn't derived from
-        // them, warn (advisory — the sentinel is instructed to run the preflight).
         let creditWarning = ""
         if (input.budgetSource !== "credits" && (await isConsoleMcpConnected(ctx)) && (await usesOpencodeModel(ctx, context?.sessionID))) {
           creditWarning = "\n⚠ opencode/ models + opencode_console connected — run teamwork_budget and derive budgetUsd from credits before dispatching."
@@ -942,9 +1173,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const run = resolved.run as string
         const state = readJson<any>(join(run, "state.json"), {})
         const tasks = state.tasks || {}
-        const lines = Object.entries(tasks).map(([id, t]: any) => `  ${clean(id, 64)}: ${clean(t?.status, 16)} (round ${Number(t?.round) || 0})`)
-        const pass = Object.values(tasks).filter((t: any) => t?.status === "pass").length
-        return { content: `Run ${basename(run)} — phase ${PHASES.has(state.phase) ? state.phase : "UNKNOWN"}\n${pass}/${lines.length} pass\n${lines.join("\n")}` }
+        const lines = Object.entries(tasks).map(([id, t]: any) => `  ${clean(id, 64)}: ${clean(t?.status, 24)} (round ${Number(t?.round) || 0})`)
+        const pass = Object.values(tasks).filter((t: any) => t?.status === "pass" || t?.status === "verified_pass").length
+        return { content: `Run ${basename(run)} — phase ${PHASES.has(state.phase) ? state.phase : "UNKNOWN"}\n${pass}/${lines.length} verified pass\n${lines.join("\n")}` }
       },
     })
 
@@ -957,11 +1188,156 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         if (resolved.error) return { content: resolved.error }
         const run = resolved.run as string
         const state = readJson<any>(join(run, "state.json"), {})
-        const open = Object.entries(state.tasks || {}).filter(([, t]: any) => t?.status !== "pass")
-        if (!open.length) return { content: `Run ${basename(run)} is complete (all tasks pass).` }
+        const taskEntries = Object.entries(state.tasks || {})
+        const allPassed = taskEntries.length > 0 && taskEntries.every(([, t]: any) => t?.status === "pass" || t?.status === "verified_pass")
+        const phase = PHASES.has(state.phase) ? state.phase : "UNKNOWN"
+        if (allPassed && state.finalMergeReceipt?.status === "MERGED") return { content: `Run ${basename(run)} is complete (all tasks verified and final merge receipt accepted).` }
+        if (allPassed) return { content: `Run ${basename(run)}: all ${taskEntries.length} tasks passed verification. Continue at phase ${phase}; task audits, ordered task merges, run audit, and final merge remain required.` }
+        const open = taskEntries.filter(([, t]: any) => t?.status !== "pass" && t?.status !== "verified_pass")
         return {
-          content: `Resume ${basename(run)} at phase ${PHASES.has(state.phase) ? state.phase : "UNKNOWN"}. Open tasks:\n` + open.map(([id, t]: any) => `  ${clean(id, 64)}: ${clean(t?.status, 16)} round ${Number(t?.round) || 0}`).join("\n"),
+          content: `Resume ${basename(run)} at phase ${phase}. Open tasks:\n` + open.map(([id, t]: any) => `  ${clean(id, 64)}: ${clean(t?.status, 24)} round ${Number(t?.round) || 0}`).join("\n"),
         }
+      },
+    })
+
+    editor.add({
+      name: "recover",
+      description: "Sentinel-only crash recovery. Reattach a uniquely identified completed child session when attribution was lost, or requeue an orphan only after OpenCode session readback confirms no matching live session; preserve attribution and append a recovery event.",
+      input: { type: "object", properties: { sessionId: { type: "string" }, taskId: { type: "string" }, reason: { type: "string" } }, required: ["taskId", "reason"], additionalProperties: false },
+      execute: async (input: any, context: any) => {
+        const resolved = resolveRun(root, input?.sessionId)
+        if (resolved.error) return { content: resolved.error }
+        const run = resolved.run as string
+        const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
+        const callerAgent = await deriveCallerAgent(ctx, run, callSession)
+        if (callerAgent !== "team/sentinel") return { content: "Error: only the authenticated Sentinel may recover an orphaned task." }
+        if (typeof input?.taskId !== "string" || !isSafeTaskId(input.taskId)) return { content: "Error: invalid taskId." }
+        const reason = clean(input.reason, 500).trim()
+        if (!reason) return { content: "Error: recovery reason is required." }
+        const stateFile = join(run, "state.json")
+        const planFile = join(run, "plan.dag.json")
+        return await withFileLock(stateFile, async () => {
+          const state = readJson<any>(stateFile, undefined)
+          const plan = readJson<any>(planFile, undefined)
+          if (!state || !Array.isArray(plan?.tasks)) return { content: "Error: missing valid plan/state." }
+          state.tasks = nullMap(state.tasks)
+          state.sessionAttribution = nullMap(state.sessionAttribution)
+          const def = plan.tasks.find((t: any) => t?.id === input.taskId)
+          if (!def) return { content: "Error: task " + input.taskId + " is not in this run." }
+          const current = state.tasks[input.taskId] || { status: "pending", round: 0 }
+          const currentStatus = String(current.status || "pending")
+          const priorRecovery = current.recovery || {}
+          if (currentStatus === "worker_active" && priorRecovery.reattachedAt && priorRecovery.reattachedSessionId && priorRecovery.reattachedSessionId === current.workerSessionId) {
+            return { content: "Recovery replay accepted: completed worker session " + current.workerSessionId + " is already reattached.", taskId: input.taskId, oldSessionId: current.workerSessionId, status: currentStatus, round: Number(current.round) || 0, idempotent: true }
+          }
+          if (["pending", "verified_fail", "worker_done"].includes(currentStatus) && priorRecovery.recoveredAt) {
+            return { content: "Recovery replay accepted: task " + input.taskId + " is already in recovered state " + currentStatus + ".", taskId: input.taskId, oldSessionId: priorRecovery.oldSessionId ?? null, status: currentStatus, round: Number(current.round) || 0, idempotent: true }
+          }
+          const isPriorReattachRecovery = currentStatus === "verified_fail"
+            && current.recovery?.oldSessionId == null
+            && Array.isArray(current.recovery?.relatedSessionIds)
+            && current.recovery.relatedSessionIds.length === 1
+            && String(current.recovery?.reason || "").includes("worker_done task_update was rejected")
+          if (!["worker_active", "verifier_active"].includes(currentStatus) && !isPriorReattachRecovery) return { content: "Error: task " + input.taskId + " is " + currentStatus + "; only active tasks can be recovered." }
+          const oldSessionId = currentStatus === "worker_active" || isPriorReattachRecovery ? current.workerSessionId : current.verifierSessionId
+          const expectedAgent = currentStatus === "worker_active" || isPriorReattachRecovery ? (def.agent || "team/worker") : "team/verifier"
+          const costs = readJson<any>(join(run, "costs.json"), {})
+          const snapshots = readSnapshots(join(run, "snapshots.json"))
+          const rootIds = Array.isArray(costs?.rootSessionIds) ? costs.rootSessionIds : Array.isArray(snapshots?.rootSessionIds) ? snapshots.rootSessionIds : []
+          if (!rootIds.length) return { content: "Error: no authoritative run root session IDs; refusing recovery." }
+          const tree = await readSessionTreeUsage(ctx, rootIds, callSession)
+          if (!tree || !["opencode database (node:sqlite)", "opencode database (sqlite3 CLI)", "opencode service API"].includes(tree.source)) return { content: "Error: authoritative OpenCode session-tree readback is unavailable; refusing recovery." }
+          const attributedIds = Object.entries(state.sessionAttribution).filter(([, value]: any) => value?.taskId === input.taskId && value?.role === (currentStatus === "worker_active" ? "worker" : "verifier")).map(([id]) => id)
+          const matchingSessions = tree.sessions.filter((item: any) => item.agent === expectedAgent && (String(item.title || "").toLowerCase().includes(String(input.taskId).toLowerCase()) || attributedIds.includes(item.id)))
+          const relatedSessionIds = matchingSessions.map((item: any) => item.id)
+          const liveMatches = matchingSessions.filter((item: any) => isLiveSessionInfo(item))
+          if (liveMatches.length) return { content: "Error: live " + expectedAgent + " session(s) still match task " + input.taskId + ": " + liveMatches.map((item: any) => item.id).join(", ") + ". Refusing recovery." }
+          const reattachCandidateId = isPriorReattachRecovery
+            ? String(current.recovery.relatedSessionIds[0] || "")
+            : (currentStatus === "worker_active"
+              ? (typeof oldSessionId === "string" && oldSessionId ? oldSessionId : relatedSessionIds.length === 1 ? relatedSessionIds[0] : "")
+              : "")
+          const reattachCandidate = reattachCandidateId
+            ? tree.sessions.find((item: any) => item.id === reattachCandidateId && item.agent === expectedAgent)
+            : undefined
+          const reattachOutcome = String(reattachCandidate?.idle_outcome ?? reattachCandidate?.idleOutcome ?? reattachCandidate?.outcome ?? "")
+          if (reattachCandidate && reattachOutcome === "succeeded" && !isLiveSessionInfo(reattachCandidate) && (currentStatus === "worker_active" || isPriorReattachRecovery)) {
+            const priorAttribution = state.sessionAttribution[reattachCandidateId]
+            if (priorAttribution?.taskId && priorAttribution.taskId !== input.taskId) return { content: "Error: completed child session " + reattachCandidateId + " is already attributed to another task; refusing reattachment." }
+            if (priorAttribution?.role && priorAttribution.role !== "worker") return { content: "Error: completed child session " + reattachCandidateId + " has a non-worker attribution; refusing reattachment." }
+            const reattachNow = new Date().toISOString()
+            const originalRound = isPriorReattachRecovery
+              ? (Number(current.recovery?.originalRound) || Math.max(1, (Number(current.round) || 1) + 1))
+              : Math.max(1, Number(current.round) || 1)
+            state.sessionAttribution[reattachCandidateId] = {
+              ...(priorAttribution || {}),
+              taskId: input.taskId,
+              round: originalRound,
+              role: "worker",
+              agent: expectedAgent,
+              model: reattachCandidate.model ?? priorAttribution?.model ?? null,
+              parentId: reattachCandidate.parentID ?? reattachCandidate.parent_id ?? priorAttribution?.parentId ?? null,
+              startedAt: null,
+              status: "worker_active",
+              reattachedAt: reattachNow,
+              originalCreatedAt: reattachCandidate.time_created ?? reattachCandidate.timeCreated ?? null,
+              originalIdleAt: reattachCandidate.time_idle ?? reattachCandidate.timeIdle ?? null,
+            }
+            state.tasks[input.taskId] = {
+              ...current,
+              status: "worker_active",
+              round: originalRound,
+              workerSessionId: reattachCandidateId,
+              workerAgent: expectedAgent,
+              workerStartedAt: null,
+              verifierSessionId: null,
+              verifierAgent: null,
+              verifierStartedAt: null,
+              executionReceipt: null,
+              executionReceiptKey: null,
+              verification: null,
+              verificationReceipt: null,
+              verificationReceiptKey: null,
+              recovery: { ...(current.recovery || {}), reattachedSessionId: reattachCandidateId, reattachedAt: reattachNow, originalRound, reason },
+              updatedAt: reattachNow,
+            }
+            state.updatedAt = reattachNow
+            writeJson(stateFile, state)
+            await appendEvent(run, { event: "task_recovered", sessionId: basename(run), taskId: input.taskId, from: currentStatus, to: "worker_active", round: originalRound, agent: callerAgent, childSessionId: reattachCandidateId, phase: state.phase ?? null, recoveryMode: "reattach_completed_worker" })
+            return { content: "Reattached completed worker session " + reattachCandidateId + " to task " + input.taskId + " at round " + originalRound + ". It may now submit its execution receipt.", taskId: input.taskId, oldSessionId: reattachCandidateId, status: "worker_active", round: originalRound }
+          }
+          let oldInfo: any
+          if (typeof oldSessionId === "string" && oldSessionId) {
+            try { oldInfo = await withTimeout(Promise.resolve(ctx.session.get({ sessionID: oldSessionId })), 2000) }
+            catch { return { content: "Error: could not read back child session " + oldSessionId + "; refusing recovery until liveness is known." } }
+            if (isLiveSessionInfo(oldInfo)) return { content: "Error: child session " + oldSessionId + " is still live; task " + input.taskId + " will not be reclaimed." }
+          }
+          const now = new Date().toISOString()
+          if (typeof oldSessionId === "string" && oldSessionId) {
+            const oldAttribution = state.sessionAttribution[oldSessionId] || { taskId: input.taskId, round: Number(current.round) || 1, role: currentStatus === "worker_active" ? "worker" : "verifier", agent: oldInfo?.agent ?? null }
+            state.sessionAttribution[oldSessionId] = { ...oldAttribution, status: "orphaned", recoveredAt: now, recoveryReason: reason }
+          }
+          let nextStatus: string
+          let nextRound = Number(current.round) || 1
+          let nextTask: any
+          if (currentStatus === "worker_active") {
+            nextStatus = nextRound > 1 ? "verified_fail" : "pending"
+            nextRound = nextRound > 1 ? nextRound - 1 : 0
+            nextTask = { ...current, status: nextStatus, round: nextRound, workerSessionId: null, workerAgent: null, workerStartedAt: null, feedback: current.feedback || reason, recovery: { oldSessionId: oldSessionId ?? null, relatedSessionIds, sessionTreeSource: tree.source, recoveredAt: now, reason }, updatedAt: now }
+          } else if (current.executionReceipt) {
+            nextStatus = "worker_done"
+            nextTask = { ...current, status: nextStatus, verifierSessionId: null, verifierAgent: null, verifierStartedAt: null, recovery: { oldSessionId, recoveredAt: now, reason }, updatedAt: now }
+          } else {
+            nextStatus = "pending"
+            nextRound = 0
+            nextTask = { ...current, status: nextStatus, round: nextRound, workerSessionId: null, workerAgent: null, workerStartedAt: null, verifierSessionId: null, verifierAgent: null, verifierStartedAt: null, recovery: { oldSessionId, recoveredAt: now, reason }, updatedAt: now }
+          }
+          state.tasks[input.taskId] = nextTask
+          state.updatedAt = now
+          writeJson(stateFile, state)
+          await appendEvent(run, { event: "task_recovered", sessionId: basename(run), taskId: input.taskId, from: currentStatus, to: nextStatus, round: nextRound, agent: callerAgent, childSessionId: oldSessionId, phase: state.phase ?? null })
+          return { content: "Recovered orphaned " + currentStatus + " task " + input.taskId + ": " + oldSessionId + " is not live. Next state: " + nextStatus + ", round " + nextRound + ".", taskId: input.taskId, oldSessionId, status: nextStatus, round: nextRound }
+        })
       },
     })
 
@@ -995,9 +1371,30 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           costs.byTask = nullMap(costs.byTask)
           // Additive key: tolerate its absence in costs.json written before it existed.
           costs.byTaskTokens = nullMap(costs.byTaskTokens)
+          costs.byAgent = nullMap(costs.byAgent)
+          costs.manualBySession = nullMap(costs.manualBySession)
           const budget = costs.budgetUsd ?? 20
+          const state = readJson<any>(join(run, "state.json"), undefined)
+          const sessionToTask = new Map<string, string>()
+          for (const [sessionID, attribution] of Object.entries(state?.sessionAttribution ?? {})) {
+            if ((attribution as any)?.taskId) sessionToTask.set(sessionID, String((attribution as any).taskId))
+          }
+          for (const [taskId, taskState] of Object.entries(state?.tasks ?? {})) {
+            if ((taskState as any)?.workerSessionId && !sessionToTask.has(String((taskState as any).workerSessionId))) sessionToTask.set(String((taskState as any).workerSessionId), taskId)
+            if ((taskState as any)?.verifierSessionId && !sessionToTask.has(String((taskState as any).verifierSessionId))) sessionToTask.set(String((taskState as any).verifierSessionId), taskId)
+          }
+          const callerTask = callSession ? sessionToTask.get(callSession) : undefined
+          if (input.taskId && callerTask && callerTask !== input.taskId) return { content: `Error: session ${callSession} belongs to task ${callerTask}, not ${input.taskId}.` }
 
-          const snaps = readSnapshots(snapshotsFile) ?? { sessionId: basename(run), rootSessionIds: [], bySession: {} }
+          let snaps = readSnapshots(snapshotsFile) ?? { sessionId: basename(run), rootSessionIds: [], bySession: {} }
+          if (costs.pendingSnapshot !== undefined) {
+            const pending = costs.pendingSnapshot
+            if (!pending || pending.sessionId !== basename(run) || !Array.isArray(pending.rootSessionIds) || !pending.bySession || typeof pending.bySession !== "object") return { content: "Error: invalid pending cost snapshot transaction; refusing to alter the ledger." }
+            writeSnapshots(snapshotsFile, pending)
+            snaps = pending
+            delete costs.pendingSnapshot
+            writeJson(file, costs)
+          }
           snaps.sessionId = basename(run)
           if (!snaps.rootSessionIds) snaps.rootSessionIds = []
           if (callSession && !snaps.rootSessionIds.includes(callSession)) {
@@ -1015,6 +1412,33 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             if (amount <= 0) return
             costs.byTask[bucketName] = Math.round(((costs.byTask[bucketName] || 0) + amount) * 1e4) / 1e4
           }
+          const removeManualForSession = (id: string) => {
+            const manual = costs.manualBySession[id]
+            if (!manual) return
+            const remaining = Math.round(((Number(costs.byTask[manual.bucket]) || 0) - (Number(manual.amountUsd) || 0)) * 1e4) / 1e4
+            if (remaining > 0) costs.byTask[manual.bucket] = remaining
+            else delete costs.byTask[manual.bucket]
+            delete costs.manualBySession[id]
+          }
+          const persistCostAndSnapshots = () => {
+            costs.pendingSnapshot = JSON.parse(JSON.stringify(snaps))
+            writeJson(file, costs)
+            writeSnapshots(snapshotsFile, snaps)
+            delete costs.pendingSnapshot
+            writeJson(file, costs)
+          }
+          const recordManual = (amount: number) => {
+            const key = callSession || "_manual"
+            const bucket = callerTask || (input.taskId ? clean(input.taskId, 64) : callSession && snaps.rootSessionIds.includes(callSession) ? "_sentinel" : "_unattributed")
+            const entry = costs.manualBySession[key] || { amountUsd: 0, bucket }
+            entry.amountUsd = Math.round(((Number(entry.amountUsd) || 0) + amount) * 1e4) / 1e4
+            entry.bucket = bucket
+            costs.manualBySession[key] = entry
+            addToBucket(bucket, amount)
+            costs.spentUsd = Math.round(Object.values(costs.byTask).reduce((a: number, b: any) => a + (Number(b) || 0), 0) * 1e4) / 1e4
+            costs.updatedAt = new Date().toISOString()
+            writeJson(file, costs)
+          }
 
           const treeResult = await readSessionTreeUsage(ctx, snaps.rootSessionIds, callSession)
           let source: string
@@ -1029,24 +1453,26 @@ export async function registerTeamworkTools(ctx: any, root: string) {
                 ? Math.round((s.cost - prev.lastCost) * 1e4) / 1e4
                 : Math.round(s.cost * 1e4) / 1e4
 
+              let sessionInfo: any
+              try { sessionInfo = await ctx.session.get({ sessionID: s.id }) } catch {}
+              const mappedTask = sessionToTask.get(s.id)
+              const isRoot = snaps.rootSessionIds.includes(s.id)
+              const bucket = mappedTask || (isRoot ? "_sentinel" : "_unattributed")
+              removeManualForSession(s.id)
               snaps.bySession[s.id] = {
                 lastCost: s.cost,
                 lastTokens: s.tokens,
-                agent: s.agent,
+                agent: s.agent ?? sessionInfo?.agent,
+                model: sessionInfo?.model ?? null,
+                parentId: s.parentId ?? sessionInfo?.parentID ?? null,
+                taskId: mappedTask ?? null,
                 timestamp: now,
               }
-
-              let bucket: string
-              if (s.id === callSession && input.taskId) {
-                bucket = clean(input.taskId, 64)
-              } else if (snaps.rootSessionIds.includes(s.id)) {
-                bucket = input.taskId ? clean(input.taskId, 64) : "_sentinel"
-              } else if (s.agent) {
-                bucket = input.taskId ? clean(input.taskId, 64) : clean(s.agent, 64)
-              } else {
-                bucket = input.taskId ? clean(input.taskId, 64) : "_unattributed"
+              if (delta > 0) {
+                addToBucket(bucket, delta)
+                const agentBucket = clean(s.agent ?? sessionInfo?.agent ?? "unknown", 64)
+                costs.byAgent[agentBucket] = Math.round(((costs.byAgent[agentBucket] || 0) + delta) * 1e4) / 1e4
               }
-              if (delta > 0) addToBucket(bucket, delta)
               accumulateTokenDelta(costs, bucket, s.tokens, prev)
 
               totalTokens.input += s.tokens.input
@@ -1061,8 +1487,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             costs.tokens = totalTokens
             costs.rootSessionIds = snaps.rootSessionIds
             costs.updatedAt = now
-            writeJson(file, costs)
-            writeSnapshots(snapshotsFile, snaps)
+            persistCostAndSnapshots()
             source = `opencode session tree (${treeResult.sessions.length} sessions, via ${treeResult.source})`
           } else if (callSession) {
             const usage = await readSessionUsage(ctx, callSession)
@@ -1072,39 +1497,29 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               const delta = prev
                 ? Math.round((usage.cost - prev.lastCost) * 1e4) / 1e4
                 : Math.round(usage.cost * 1e4) / 1e4
+              removeManualForSession(callSession)
               snaps.bySession[callSession] = { lastCost: usage.cost, lastTokens: usage.tokens, timestamp: now }
-              const bucket = input.taskId ? clean(input.taskId, 64) : "_unattributed"
+              const bucket = sessionToTask.get(callSession) || (snaps.rootSessionIds.includes(callSession) ? "_sentinel" : "_unattributed")
               if (delta > 0) addToBucket(bucket, delta)
               accumulateTokenDelta(costs, bucket, usage.tokens, prev)
               costs.spentUsd =
                 Math.round(Object.values(costs.byTask).reduce((a: number, b: any) => a + (Number(b) || 0), 0) * 1e4) / 1e4
               costs.updatedAt = now
-              writeJson(file, costs)
-              writeSnapshots(snapshotsFile, snaps)
+              persistCostAndSnapshots()
               source = `opencode session ${callSession}`
             } else if (typeof input?.addUsd === "number" && Number.isFinite(input.addUsd)) {
               if (input.addUsd < 0) return { content: "Error: addUsd must be non-negative" }
-              const bucket = input.taskId ? clean(input.taskId, 64) : "_unattributed"
-              addToBucket(bucket, input.addUsd)
-              costs.spentUsd =
-                Math.round(Object.values(costs.byTask).reduce((a: number, b: any) => a + (Number(b) || 0), 0) * 1e4) / 1e4
-              costs.updatedAt = new Date().toISOString()
-              writeJson(file, costs)
+              recordManual(input.addUsd)
               source = "manual (client unavailable)"
             } else {
-              source = "manual (client unavailable)"
+              return { content: "Budget: $" + budget + " · spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; budget gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
             }
           } else if (typeof input?.addUsd === "number" && Number.isFinite(input.addUsd)) {
             if (input.addUsd < 0) return { content: "Error: addUsd must be non-negative" }
-            const bucket = input.taskId ? clean(input.taskId, 64) : "_unattributed"
-            addToBucket(bucket, input.addUsd)
-            costs.spentUsd =
-              Math.round(Object.values(costs.byTask).reduce((a: number, b: any) => a + (Number(b) || 0), 0) * 1e4) / 1e4
-            costs.updatedAt = new Date().toISOString()
-            writeJson(file, costs)
+            recordManual(input.addUsd)
             source = "manual (client unavailable)"
           } else {
-            source = "manual (client unavailable)"
+            return { content: "Budget: $" + budget + " · spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; budget gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
           }
 
           const pct = budget ? Math.floor((costs.spentUsd / budget) * 100) : 0
@@ -1172,21 +1587,30 @@ export async function registerTeamworkTools(ctx: any, root: string) {
     editor.add({
       name: "next",
       description:
-        "Determine the next actionable tasks in the DAG based on dependencies and current lifecycle states. Returns tasks ready for worker dispatch, tasks ready for verifier dispatch, in-progress tasks, or signals completion/deadlock.",
+        "Determine next actionable DAG work, including task-scoped security audits, dependency-ordered task merges, the run-scoped security audit, and final merge. ALL_PASSED is returned only after the final merge receipt is verified.",
       input: {
         type: "object",
         properties: {
           sessionId: { type: "string", description: "Teamwork session id (defaults to active run)." },
+          maxConcurrentWorkers: { type: "number", description: "Optional capacity change (1–8). Raising above 5 requires five live worker sessions verified from OpenCode session readback." },
         },
         additionalProperties: false,
       },
-      execute: async (input: any) => {
+      execute: async (input: any, context: any) => {
         const resolved = resolveRun(root, input?.sessionId)
         if (resolved.error) return { content: resolved.error }
         const run = resolved.run as string
 
         const plan = readJson<any>(join(run, "plan.dag.json"), undefined)
         const state = readJson<any>(join(run, "state.json"), undefined)
+        const stateFile = join(run, "state.json")
+        const stateSnapshot = JSON.stringify(state)
+        const writeStateIfUnchanged = async () => withFileLock(stateFile, () => {
+          const latest = readJson<any>(stateFile, undefined)
+          if (!latest || JSON.stringify(latest) !== stateSnapshot) return false
+          writeJson(stateFile, state)
+          return true
+        })
         if (!plan || !Array.isArray(plan.tasks)) {
           return { content: `No valid plan.dag.json found for run ${basename(run)}.` }
         }
@@ -1194,6 +1618,35 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           return { content: `No valid state.json found for run ${basename(run)}.` }
         }
 
+        const planFile = join(run, "plan.dag.json")
+        let workerLimit = Number.isInteger(plan.maxConcurrentWorkers) ? Number(plan.maxConcurrentWorkers) : 5
+        if (input.maxConcurrentWorkers !== undefined) {
+          const requested = Number(input.maxConcurrentWorkers)
+          if (!Number.isInteger(requested) || requested < 1 || requested > 8) return { content: "Error: maxConcurrentWorkers must be an integer from 1 to 8." }
+          const callerAgent = await deriveCallerAgent(ctx, run, context?.sessionID)
+          if (callerAgent !== "team/sentinel") return { content: "Error: only the authenticated Sentinel session may change worker capacity." }
+          if (requested > workerLimit) {
+            const active = plan.tasks.filter((t: any) => state.tasks[t.id]?.status === "worker_active")
+            const live = [] as any[]
+            for (const def of active) {
+              const sessionID = state.tasks[def.id]?.workerSessionId
+              if (!sessionID) continue
+              try {
+                const info: any = await withTimeout(Promise.resolve(ctx.session.get({ sessionID })), 2000)
+                if (isLiveSessionInfo(info, def.agent || "team/worker")) live.push({ taskId: def.id, sessionID, agent: info.agent })
+              } catch {}
+            }
+            const required = Math.min(5, requested)
+            if (live.length < required) return { content: `Error: capacity increase to ${requested} requires ${required} simultaneously live worker sessions; readback confirms ${live.length}.`, liveWorkers: live }
+          }
+          if (requested !== workerLimit) {
+            const previous = workerLimit
+            plan.maxConcurrentWorkers = requested
+            writeJson(planFile, plan)
+            await appendEvent(run, { event: "worker_capacity_changed", sessionId: basename(run), from: String(previous), to: String(requested), agent: callerAgent, phase: state.phase ?? null })
+            workerLimit = requested
+          }
+        }
         const taskDefs = new Map<string, any>(plan.tasks.map((t: any) => [t.id, t]))
         const taskStates = nullMap<any>(state.tasks)
 
@@ -1238,13 +1691,14 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             continue
           }
 
-          const allDepsPassed = deps.every(isPassed)
+          const allDepsPassed = deps.every((dep: string) => isPassed(dep))
 
           if (status === "worker_done") {
             readyForVerifier.push({
               id,
               agent: "team/verifier",
-              branch: st.branch || `teamwork/${basename(run)}-${id}`,
+              branch: st.branch || def.branch || ("teamwork/" + basename(run) + "-" + id),
+              worktree: st.worktree || def.worktree,
               round,
               summary: st.summary,
             })
@@ -1264,57 +1718,128 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               maxRounds,
               requirements: def.requirements || [],
               dependsOn: deps,
-              branch: st.branch || `teamwork/${basename(run)}-${id}`,
+              branch: st.branch || def.branch || ("teamwork/" + basename(run) + "-" + id),
+              worktree: st.worktree || def.worktree,
               feedback: st.feedback,
               avoidPitfalls: pitfalls,
             })
           }
         }
 
-        if (passedTasks.length === taskDefs.size) {
-          const auditFile = join(run, "verify", "security-audit.json")
-          const audit = existsSync(auditFile) ? readJson<any>(auditFile, undefined) : undefined
+        const activeWorkerCount = Array.from(taskDefs.keys()).filter((id) => taskStates[id]?.status === "worker_active").length
+        const availableWorkerSlots = Math.max(0, workerLimit - activeWorkerCount)
+        const readyWorkerCandidates = readyForWorker.length
+        if (readyForWorker.length > availableWorkerSlots) readyForWorker.splice(availableWorkerSlots)
+        const queuedForWorker = Math.max(0, readyWorkerCandidates - readyForWorker.length)
+        const workerSessions: any[] = []
+        for (const [id, def] of taskDefs.entries()) {
+          const st = taskStates[id]
+          if (st?.status !== "worker_active" || !st.workerSessionId) continue
+          let info: any
+          try { info = await withTimeout(Promise.resolve(ctx.session.get({ sessionID: st.workerSessionId })), 2000) } catch {}
+          workerSessions.push({ taskId: id, sessionID: st.workerSessionId, agent: info?.agent, model: info?.model, parentID: info?.parentID, sessionStatus: info?.status, idleOutcome: info?.idle_outcome, timeIdle: info?.time_idle, live: isLiveSessionInfo(info, def.agent || "team/worker") })
+        }
+        const workerCapacity = { limit: workerLimit, active: activeWorkerCount, available: availableWorkerSlots, queued: queuedForWorker, live: workerSessions.filter((x) => x.live).length }
 
-          if (!audit || audit.status !== "PASS") {
-            const auditFailed = audit && audit.status === "FAIL"
-            if (state.phase !== "SECURITY_AUDIT" && !auditFailed) {
-              state.phase = "SECURITY_AUDIT"
-              writeJson(join(run, "state.json"), state)
-            }
-
-            if (auditFailed) {
-              const crit = Number(audit?.severityCounts?.critical) || 0
-              const high = Number(audit?.severityCounts?.high) || 0
-              return {
-                content: `BLOCKED_BY_SECURITY: All tasks passed functional verification, but security audit FAILED with ${crit} Critical and ${high} High findings.\nFix findings before final merge.\nReport: ${auditFile}`,
-                status: "BLOCKED_BY_SECURITY",
-                auditReport: auditFile,
-                passedCount: passedTasks.length,
-              }
-            }
-
-            return {
-              content: `READY_FOR_SECURITY_AUDIT: All ${taskDefs.size} tasks passed functional verification and are merged into base.\nMandatory Security Gate: Dispatch team/security-auditor on sentinel worktree before final merge.\nRun teamwork_security_audit tool when audit completes.`,
-              status: "READY_FOR_SECURITY_AUDIT",
-              agent: "team/security-auditor",
-              passedCount: passedTasks.length,
-            }
+        const readyForTaskAudit: any[] = []
+        const readyForTaskMerge: any[] = []
+        const waitingForTaskMerge: any[] = []
+        const blockedBySecurity: any[] = []
+        for (const passed of passedTasks) {
+          const id = passed.id
+          const def = taskDefs.get(id)
+          const taskState = taskStates[id] || {}
+          const branch = clean(taskState.branch || def?.branch || ("teamwork/" + basename(run) + "-" + id), 120)
+          const commitSha = String(taskState.executionReceipt?.commitSha || "").toLowerCase()
+          if (taskMergeReceiptValid(run, state, id, branch, commitSha)) continue
+          let branchHead = ""
+          try { branchHead = gitText(root, ["rev-parse", "--verify", branch + "^{commit}"]).toLowerCase() } catch {}
+          const auditValid = !!commitSha && branchHead === commitSha && auditReceiptValid(run, state, "task", id, branch, commitSha)
+          if (!auditValid) {
+            const auditFile = join(run, "verify", "security-audit-task-" + id + ".json")
+            const audit = existsSync(auditFile) ? readJson<any>(auditFile, undefined) : undefined
+            if (audit?.status === "FAIL") blockedBySecurity.push({ id, report: auditFile, findings: audit.severityCounts || {} })
+            else readyForTaskAudit.push({ id, agent: "team/security-auditor", branch, commitSha, worktree: taskState.worktree || def?.worktree })
+            continue
           }
-
-          if (state.phase !== "MERGE" && state.phase !== "DONE") {
-            state.phase = "MERGE"
-            writeJson(join(run, "state.json"), state)
-          }
-
-          return {
-            content: `ALL_TASKS_PASSED: All ${taskDefs.size} tasks have passed verification and security audit PASSED. Ready to merge Sentinel base worktree to user branch and present final artifact.`,
-            status: "ALL_PASSED",
-            passedCount: passedTasks.length,
-            securityAuditPassed: true,
-          }
+          const deps = Array.isArray(def?.dependsOn) ? def.dependsOn : []
+          const unmergedDeps = deps.filter((dep: string) => {
+            const depDef = taskDefs.get(dep)
+            const depState = taskStates[dep] || {}
+            const depBranch = clean(depState.branch || depDef?.branch || ("teamwork/" + basename(run) + "-" + dep), 120)
+            const depSha = String(depState.executionReceipt?.commitSha || "").toLowerCase()
+            return !taskMergeReceiptValid(run, state, dep, depBranch, depSha)
+          })
+          if (unmergedDeps.length) waitingForTaskMerge.push({ id, dependsOn: unmergedDeps, branch, commitSha })
+          else readyForTaskMerge.push({ id, branch, commitSha, agent: "team/sentinel" })
         }
 
-        if (!readyForWorker.length && !readyForVerifier.length && !inProgress.length) {
+        const allTasksPassed = passedTasks.length === taskDefs.size
+        if (blockedBySecurity.length) state.phase = "BLOCKED_BY_SECURITY"
+        else if (readyForTaskAudit.length) state.phase = "TASK_AUDIT"
+        else if (readyForTaskMerge.length || waitingForTaskMerge.length) state.phase = "TASK_MERGE"
+        if (blockedBySecurity.length || readyForTaskAudit.length || readyForTaskMerge.length || waitingForTaskMerge.length) {
+          if (!(await writeStateIfUnchanged())) return { content: "State changed during worker-session readback; no stale write was made. Retry teamwork_next.", status: "RETRY_STATE_CHANGED" }
+        }
+
+        if (blockedBySecurity.length && allTasksPassed && !readyForTaskAudit.length && !readyForTaskMerge.length) {
+          return { content: "BLOCKED_BY_SECURITY: task-scoped security audit failed for " + blockedBySecurity.map((x) => x.id).join(", ") + ". Other independent tasks may continue.", status: "BLOCKED_BY_SECURITY", blockedBySecurity, readyForWorker, readyForVerifier, workerCapacity, workerSessions, passedCount: passedTasks.length, totalTasks: taskDefs.size }
+        }
+        if (readyForTaskAudit.length) {
+          return { content: "READY_FOR_TASK_AUDIT: dispatch the security auditor on each listed task branch at the exact commitSha before Sentinel merges it.", status: "READY_FOR_TASK_AUDIT", readyForTaskAudit, readyForTaskMerge, waitingForTaskMerge, blockedBySecurity, readyForWorker, readyForVerifier, workerCapacity, workerSessions, passedCount: passedTasks.length, totalTasks: taskDefs.size }
+        }
+        if (readyForTaskMerge.length) {
+          return { content: "READY_FOR_TASK_MERGE: Sentinel may merge only the listed audited task branches. Dependencies must already have accepted merge receipts.", status: "READY_FOR_TASK_MERGE", readyForTaskMerge, waitingForTaskMerge, blockedBySecurity, readyForWorker, readyForVerifier, workerCapacity, workerSessions, passedCount: passedTasks.length, totalTasks: taskDefs.size }
+        }
+        if (allTasksPassed && waitingForTaskMerge.length) {
+          return { content: "WAITING_FOR_TASK_MERGE: dependent tasks are verified and audited but cannot merge until their dependencies are merged: " + waitingForTaskMerge.map((x) => x.id + " waits for " + x.dependsOn.join(", ")).join("; "), status: "WAITING_FOR_TASK_MERGE", waitingForTaskMerge, blockedBySecurity, passedCount: passedTasks.length, totalTasks: taskDefs.size }
+        }
+        if (allTasksPassed) {
+          const sentinelBranch = "teamwork/base-" + basename(run)
+          let sentinelHead = ""
+          try { sentinelHead = gitText(root, ["rev-parse", "--verify", sentinelBranch + "^{commit}"]).toLowerCase() } catch {}
+          if (!sentinelHead) return { content: "WAITING_FOR_SENTINEL: all tasks passed and merged, but the Sentinel base branch is unavailable.", status: "WAITING_FOR_SENTINEL", passedCount: passedTasks.length, totalTasks: taskDefs.size }
+          const runAuditFile = join(run, "verify", "security-audit.json")
+          const runAudit = existsSync(runAuditFile) ? readJson<any>(runAuditFile, undefined) : undefined
+          if (runAudit?.status === "FAIL") {
+            const crit = Number(runAudit?.severityCounts?.critical) || 0
+            const high = Number(runAudit?.severityCounts?.high) || 0
+            state.phase = "BLOCKED_BY_SECURITY"
+            if (!(await writeStateIfUnchanged())) return { content: "State changed during worker-session readback; no stale write was made. Retry teamwork_next.", status: "RETRY_STATE_CHANGED" }
+            return { content: "BLOCKED_BY_SECURITY: run-scoped audit FAILED with " + crit + " Critical and " + high + " High findings.", status: "BLOCKED_BY_SECURITY", auditReport: runAuditFile, passedCount: passedTasks.length }
+          }
+          if (!auditReceiptValid(run, state, "run", undefined, sentinelBranch, sentinelHead)) {
+            state.phase = "SECURITY_AUDIT"
+            if (!(await writeStateIfUnchanged())) return { content: "State changed during worker-session readback; no stale write was made. Retry teamwork_next.", status: "RETRY_STATE_CHANGED" }
+            return { content: "READY_FOR_SECURITY_AUDIT: all task merge receipts are accepted. Dispatch team/security-auditor on the clean Sentinel base at " + sentinelHead + ".", status: "READY_FOR_SECURITY_AUDIT", agent: "team/security-auditor", branch: sentinelBranch, commitSha: sentinelHead, passedCount: passedTasks.length }
+          }
+          const finalReceipt = state.finalMergeReceipt
+          if (finalReceipt) {
+            try {
+              const rootBranch = gitText(root, ["branch", "--show-current"])
+              const rootHead = gitText(root, ["rev-parse", "HEAD"]).toLowerCase()
+              const rootDirty = externalGitStatus(root, basename(run))
+              if (finalReceipt.status === "MERGED" && finalReceipt.originalBranch === state.originalBranch && finalReceipt.originalHead === state.originalHead && finalReceipt.sentinelBranch === sentinelBranch && finalReceipt.sentinelHead === sentinelHead && rootBranch === state.originalBranch && rootHead === String(finalReceipt.mergedHead || "").toLowerCase() && !rootDirty && gitIsAncestor(root, sentinelHead, rootHead)) {
+                state.phase = "DONE"
+                if (!(await writeStateIfUnchanged())) return { content: "State changed during worker-session readback; no stale write was made. Retry teamwork_next.", status: "RETRY_STATE_CHANGED" }
+                return { content: "ALL_PASSED: task merges, run-scoped audit, and final merge are all verified; replay is idempotent.", status: "ALL_PASSED", passedCount: passedTasks.length, securityAuditPassed: true, finalMergeReceipt: finalReceipt }
+              }
+            } catch {}
+            return { content: "FINAL_MERGE_RECEIPT_STALE: final merge receipt no longer matches the original branch/HEAD or integrated result.", status: "FINAL_MERGE_RECEIPT_STALE", finalMergeReceipt: finalReceipt }
+          }
+          if (!state.originalClean || !state.originalBranch || !state.originalHead) return { content: "FINAL_MERGE_BLOCKED: run was not planned from a clean Git branch; preserve the original checkout and re-plan from a clean state.", status: "FINAL_MERGE_BLOCKED" }
+          try {
+            const rootBranch = gitText(root, ["branch", "--show-current"])
+            const rootHead = gitText(root, ["rev-parse", "HEAD"]).toLowerCase()
+            const rootDirty = externalGitStatus(root, basename(run))
+            if (rootBranch !== state.originalBranch || rootHead !== String(state.originalHead).toLowerCase() || rootDirty) return { content: "FINAL_MERGE_BLOCKED: original branch, HEAD, or clean working-tree baseline changed since planning.", status: "FINAL_MERGE_BLOCKED", originalBranch: state.originalBranch, originalHead: state.originalHead, currentBranch: rootBranch, currentHead: rootHead, dirty: rootDirty }
+          } catch { return { content: "FINAL_MERGE_BLOCKED: unable to verify the original branch/HEAD baseline.", status: "FINAL_MERGE_BLOCKED" } }
+          state.phase = "FINAL_MERGE"
+          if (!(await writeStateIfUnchanged())) return { content: "State changed during worker-session readback; no stale write was made. Retry teamwork_next.", status: "RETRY_STATE_CHANGED" }
+          return { content: "READY_FOR_FINAL_MERGE: all task merge receipts and the run-scoped audit are valid. Sentinel may now call teamwork_worktree with action=final_merge.", status: "READY_FOR_FINAL_MERGE", agent: "team/sentinel", branch: sentinelBranch, commitSha: sentinelHead, passedCount: passedTasks.length }
+        }
+        if (blockedBySecurity.length && !readyForWorker.length && !readyForVerifier.length && !inProgress.length && !readyForTaskAudit.length && !readyForTaskMerge.length) return { content: "BLOCKED_BY_SECURITY: " + blockedBySecurity.map((x) => x.id).join(", ") + " has a failing task audit; repair and re-audit before proceeding.", status: "BLOCKED_BY_SECURITY", blockedBySecurity, passedCount: passedTasks.length, totalTasks: taskDefs.size }
+        if (!readyForWorker.length && !readyForVerifier.length && !inProgress.length && !readyForTaskAudit.length && !readyForTaskMerge.length && !waitingForTaskMerge.length) {
           return {
             content: `DEADLOCK_OR_BLOCKED: No tasks can proceed.\nBlocked tasks (${blockedTasks.length}):\n` +
               blockedTasks.map((t) => `  - ${t.id}: ${t.reason}`).join("\n"),
@@ -1323,7 +1848,11 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           }
         }
 
-        const lines = [`DAG Status for run ${basename(run)}:`]
+        const lines = [`DAG Status for run ${basename(run)}:`, `Worker capacity: ${workerCapacity.active}/${workerCapacity.limit} active; ${workerCapacity.available} slots available; ${workerCapacity.queued} queued; ${workerCapacity.live} live sessions confirmed.`]
+        if (blockedBySecurity.length) lines.push("\nBLOCKED BY SECURITY AUDIT: " + blockedBySecurity.map((x) => x.id).join(", "))
+        if (readyForTaskAudit.length) lines.push("\nREADY FOR TASK SECURITY AUDIT: " + readyForTaskAudit.map((x) => x.id + " @ " + x.commitSha).join("; "))
+        if (readyForTaskMerge.length) lines.push("\nREADY FOR TASK MERGE: " + readyForTaskMerge.map((x) => x.id).join(", "))
+        if (waitingForTaskMerge.length) lines.push("\nWAITING FOR DEPENDENCY MERGE: " + waitingForTaskMerge.map((x) => x.id + " waits for " + x.dependsOn.join(", ")).join("; "))
         if (readyForWorker.length) {
           lines.push(`\n▶ READY FOR WORKER (${readyForWorker.length}): Dispatch worker subagent for each in parallel:`)
           for (const t of readyForWorker) {
@@ -1353,7 +1882,13 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           content: lines.join("\n"),
           readyForWorker,
           readyForVerifier,
+          readyForTaskAudit,
+          readyForTaskMerge,
+          waitingForTaskMerge,
+          blockedBySecurity,
           inProgress,
+          workerCapacity,
+          workerSessions,
           passedCount: passedTasks.length,
           totalTasks: taskDefs.size,
         }
@@ -1363,34 +1898,42 @@ export async function registerTeamworkTools(ctx: any, root: string) {
     editor.add({
       name: "task_update",
       description:
-        "Update a task's lifecycle status, round, branch, and verification report in state.json. Lifecycle: pending -> worker_active -> worker_done -> verifier_active -> verified_pass | verified_fail | blocked.",
+        "Authoritative Teamwork lifecycle reducer. Worker and verifier agents update their own sessions; terminal states require structured execution/verification receipts. Enforces DAG dependencies, valid transitions, and idempotent replay.",
       input: {
         type: "object",
         properties: {
           sessionId: { type: "string" },
           taskId: { type: "string", description: "The task ID defined in plan.dag.json." },
-          status: {
-            type: "string",
-            description: "pending | worker_active | worker_done | verifier_active | verified_pass | verified_fail | blocked",
-          },
-          agent: {
-            type: "string",
-            description:
-              "Optional. The actor that performed this transition (e.g. team/worker or team/verifier). Recorded in events.jsonl; when omitted the calling session's agent, then the plan-declared agent, is recorded.",
-          },
+          status: { type: "string", description: "pending | worker_active | worker_done | verifier_active | verified_pass | verified_fail (pass/fail/running aliases accepted)" },
+          agent: { type: "string", description: "Optional assertion only; must match the authenticated calling session agent." },
           round: { type: "number" },
           branch: { type: "string" },
           worktree: { type: "string" },
-          summary: { type: "string", description: "Short summary of what worker implemented." },
-          feedback: { type: "string", description: "Feedback from verifier for the next worker round." },
+          summary: { type: "string" },
+          feedback: { type: "string" },
+          executionReceipt: {
+            type: "object",
+            properties: {
+              branch: { type: "string" },
+              commitSha: { type: "string" },
+              summary: { type: "string" },
+              checks: { type: "array", items: { type: "object", properties: { name: { type: "string" }, command: { type: "string" }, exitCode: { type: "number" } }, required: ["name", "command", "exitCode"] } },
+              artifacts: { type: "array", items: { type: "string" } },
+            },
+            required: ["branch", "commitSha", "summary", "checks", "artifacts"],
+          },
           verification: {
             type: "object",
             properties: {
               status: { type: "string", description: "PASS | FAIL" },
               passedChecks: { type: "number" },
               totalChecks: { type: "number" },
-              fatalFindings: { type: "array", items: { type: "string" } },
+              fatalFindings: { type: "array", items: { type: "object" } },
+              reportPath: { type: "string" },
+              commitSha: { type: "string" },
+              round: { type: "number" },
             },
+            required: ["status", "passedChecks", "totalChecks", "fatalFindings", "reportPath", "commitSha", "round"],
           },
         },
         required: ["taskId", "status"],
@@ -1403,108 +1946,164 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         const stateFile = join(run, "state.json")
         const planFile = join(run, "plan.dag.json")
         const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
-
-        const taskId = clean(input.taskId, 64)
-        if (!taskId) return { content: "Error: taskId is required" }
+        const rawTaskId = input?.taskId
+        if (typeof rawTaskId !== "string" || !isSafeTaskId(rawTaskId)) {
+          return { content: `Error: invalid taskId "${clean(rawTaskId, 32)}"` }
+        }
+        const taskId = rawTaskId
 
         return await withFileLock(stateFile, async () => {
           const state = readJson<any>(stateFile, undefined)
-          if (!state || typeof state.tasks !== "object") {
-            return { content: `Error: No state.json found for run ${basename(run)}.` }
-          }
-          // SEC-1: null-prototype task map; existence is an OWN-property check, never truthiness.
-          state.tasks = nullMap(state.tasks)
           const plan = readJson<any>(planFile, undefined)
-          const def = Array.isArray(plan?.tasks) ? plan.tasks.find((t: any) => t.id === taskId) : undefined
-          if (!def && !Object.prototype.hasOwnProperty.call(state.tasks, taskId)) {
-            return { content: `Error: Task "${taskId}" not found in plan or state.` }
+          if (!state || typeof state.tasks !== "object" || !Array.isArray(plan?.tasks)) {
+            return { content: `Error: missing valid plan/state for run ${basename(run)}.` }
           }
-
+          state.tasks = nullMap(state.tasks)
+          state.sessionAttribution = nullMap(state.sessionAttribution)
+          const def = plan.tasks.find((t: any) => t?.id === taskId)
+          if (!def) return { content: `Error: Task "${taskId}" not found in plan.` }
+          const current = state.tasks[taskId] || { status: "pending", round: 0 }
+          const currentStatus = typeof current.status === "string" ? current.status : "pending"
+          const maxRounds = Number(def.maxRounds) > 0 ? Number(def.maxRounds) : 4
           let status = clean(input.status, 32)
           if (status === "pass") status = "verified_pass"
           else if (status === "fail") status = "verified_fail"
           else if (status === "running") status = "worker_active"
+          const valid = new Set(["worker_active", "worker_done", "verifier_active", "verified_pass", "verified_fail"])
+          if (!valid.has(status)) return { content: `Error: invalid externally-set status "${status}"; blocked is derived by the reducer.` }
 
-          const VALID_STATUSES = new Set([
-            "pending",
-            "worker_active",
-            "worker_done",
-            "verifier_active",
-            "verified_pass",
-            "verified_fail",
-            "blocked",
-          ])
-          if (!VALID_STATUSES.has(status)) {
-            return { content: `Error: Invalid status "${status}". Allowed: ${Array.from(VALID_STATUSES).join(", ")}` }
+          let callerInfo: any
+          const callerAgent = await (async () => {
+            if (!callSession || typeof ctx?.session?.get !== "function") return undefined
+            try {
+              const info: any = await withTimeout(Promise.resolve(ctx.session.get({ sessionID: callSession })), 2000)
+              callerInfo = info
+              const value = typeof info?.agent === "string" ? clean(info.agent, 64).trim() : ""
+              return value || undefined
+            } catch { return undefined }
+          })()
+          if (!callerAgent) return { content: "Error: authenticated calling session agent is unavailable; refusing lifecycle mutation." }
+          if (input.agent !== undefined && clean(input.agent, 64).trim() !== callerAgent) {
+            return { content: "Error: caller-supplied agent assertion does not match the authenticated session." }
           }
 
-          const current = state.tasks[taskId] || { status: "pending", round: 0 }
-          const fromStatus = typeof current.status === "string" ? current.status : "pending"
-          const maxRounds = Number(def?.maxRounds) || 4
-          let round = Number.isFinite(input.round) ? Number(input.round) : (Number(current.round) || 0)
+          const workerAgent = clean(def.agent || "team/worker", 64)
+          const expectedBranch = clean(def.branch || ("teamwork/" + basename(run) + "-" + taskId), 120)
+          const currentRound = Number(current.round) || 0
+          const round = Number.isFinite(input.round)
+            ? Number(input.round)
+            : status === "worker_active"
+              ? (currentStatus === "verified_fail" ? currentRound + 1 : currentStatus === "pending" ? 1 : currentRound)
+              : currentRound
+          if (!Number.isInteger(round) || round < 1) return { content: "Error: round must be a positive integer." }
+          const fingerprint = (value: any) => JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v)
+          const idempotent = (message: string) => ({ content: message, taskId, status: currentStatus, round: currentRound, idempotent: true })
 
-          if (status === "worker_active" && !Number.isFinite(input.round)) {
-            round = Math.max(1, (Number(current.round) || 0) + (current.status === "verified_fail" ? 1 : 0))
+          if (status === "worker_active" && currentStatus === "worker_active" && current.workerSessionId === callSession && currentRound === round) {
+            return idempotent(`Task ${taskId} worker_active replay accepted (same worker session and round).`)
+          }
+          if (status === "worker_done" && currentStatus === "worker_done" && current.workerSessionId === callSession && current.executionReceiptKey && current.executionReceiptKey === fingerprint(input.executionReceipt)) {
+            return idempotent(`Task ${taskId} worker_done replay accepted (same execution receipt).`)
+          }
+          if (status === "verifier_active" && currentStatus === "verifier_active" && current.verifierSessionId === callSession && currentRound === round) {
+            return idempotent(`Task ${taskId} verifier_active replay accepted (same verifier session and round).`)
+          }
+          if ((status === "verified_pass" || status === "verified_fail") && current.verificationReceiptKey && current.verificationReceiptKey === fingerprint(input.verification) && current.verifierSessionId === callSession && (currentStatus === status || (currentStatus === "blocked" && status === "verified_fail"))) {
+            return idempotent(`Task ${taskId} verification replay accepted (same verification receipt).`)
           }
 
-          if ((status === "verified_fail" || status === "fail") && round >= maxRounds) {
-            status = "blocked"
+          const deps = Array.isArray(def.dependsOn) ? def.dependsOn as string[] : []
+          if (status === "worker_active") {
+            if (callerAgent !== workerAgent) return { content: `Error: ${callerAgent} cannot start task ${taskId}; expected ${workerAgent}.` }
+            const expectedRound = currentStatus === "pending" ? 1 : currentStatus === "verified_fail" ? currentRound + 1 : -1
+            if (round !== expectedRound) return { content: `Error: invalid worker round ${round}; expected ${expectedRound}.` }
+            const blockedDep = deps.find((dep) => !["verified_pass", "pass"].includes(String(state.tasks[dep]?.status || "pending")))
+            if (blockedDep) return { content: `Error: dependency ${blockedDep} has not passed verification; task ${taskId} cannot start.` }
+            if (input.branch && clean(input.branch, 120) !== expectedBranch) return { content: `Error: branch mismatch (expected ${expectedBranch}; branch=${clean(input.branch, 120)}).` }
+            const startedAt = new Date().toISOString()
+            state.tasks[taskId] = { ...current, status, round, branch: expectedBranch, ...(input.worktree ? { worktree: clean(input.worktree, 200) } : {}), workerSessionId: callSession, workerAgent: callerAgent, workerStartedAt: startedAt, verifierSessionId: null, verifierAgent: null, executionReceipt: null, executionReceiptKey: null, verification: null, verificationReceipt: null, verificationReceiptKey: null, updatedAt: startedAt }
+            state.sessionAttribution[callSession] = { taskId, round, role: "worker", agent: callerAgent, model: callerInfo?.model ?? null, parentId: callerInfo?.parentID ?? null, startedAt, status: "worker_active" }
+          } else if (status === "worker_done") {
+            if (callerAgent !== workerAgent) return { content: `Error: ${callerAgent} cannot complete task ${taskId}; expected ${workerAgent}.` }
+            if (currentStatus !== "worker_active" || current.workerSessionId !== callSession || round !== currentRound) return { content: `Error: worker_done requires the active worker session for task ${taskId}, round ${currentRound} (callerSession=${callSession ?? "missing"}, recordedWorkerSession=${current.workerSessionId ?? "missing"}, callerAgent=${callerAgent ?? "missing"}, callerParent=${callerInfo?.parentID ?? "missing"}, recordedWorkerAgent=${current.workerAgent ?? "missing"}, requestedRound=${round}).` }
+            const receipt = input.executionReceipt
+            if (!receipt || clean(receipt.branch, 120) !== expectedBranch || !/^[a-f0-9]{40,64}$/i.test(String(receipt.commitSha || "")) || !clean(receipt.summary, 300).trim() || !Array.isArray(receipt.checks) || receipt.checks.length === 0 || receipt.checks.some((c: any) => !clean(c?.name, 80).trim() || !clean(c?.command, 240).trim() || !Number.isInteger(Number(c?.exitCode))) || !Array.isArray(receipt.artifacts) || receipt.artifacts.length === 0) {
+              return { content: "Error: worker_done requires a valid executionReceipt (branch, commitSha, summary, checks, artifacts)." }
+            }
+            const commitSha = String(receipt.commitSha).toLowerCase()
+            let isGit = false
+            try {
+              isGit = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim() === "true"
+            } catch {
+              return { content: "Error: unable to verify the project Git root; refusing an unverifiable executionReceipt commitSha." }
+            }
+            if (!isGit) return { content: "Error: project root is not a Git repository; refusing an unverifiable executionReceipt commitSha." }
+            try {
+              const actual = execFileSync("git", ["rev-parse", "--verify", expectedBranch + "^{commit}"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim().toLowerCase()
+              if (actual !== commitSha) return { content: "Error: executionReceipt commitSha does not match the task branch tip." }
+            } catch { return { content: "Error: task branch " + expectedBranch + " has no verifiable commit." } }
+            const executionReceipt = { branch: expectedBranch, commitSha, summary: clean(receipt.summary, 300), checks: receipt.checks.map((c: any) => ({ name: clean(c.name, 80), command: clean(c.command, 240), exitCode: Number(c.exitCode) })), artifacts: receipt.artifacts.map((a: any) => clean(a, 200)).filter(Boolean), sessionId: callSession, agent: callerAgent, round }
+            if (!executionReceipt.artifacts.length) return { content: "Error: executionReceipt must include at least one artifact path." }
+            const finishedAt = new Date().toISOString()
+            const attribution = state.sessionAttribution[callSession] ?? { taskId, round, role: "worker", agent: callerAgent, startedAt: current.workerStartedAt ?? null }
+            const elapsedMs = attribution.startedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(attribution.startedAt)) : null
+            state.sessionAttribution[callSession] = { ...attribution, finishedAt, elapsedMs, status: "worker_done", commitSha }
+            state.tasks[taskId] = { ...current, status, round, branch: expectedBranch, summary: executionReceipt.summary, executionReceipt, executionReceiptKey: fingerprint(input.executionReceipt), workerFinishedAt: finishedAt, workerElapsedMs: elapsedMs, updatedAt: finishedAt }
+          } else if (status === "verifier_active") {
+            if (callerAgent !== "team/verifier") return { content: `Error: ${callerAgent} cannot verify task ${taskId}; expected team/verifier.` }
+            if (currentStatus !== "worker_done" || round !== currentRound) return { content: `Error: verifier_active requires worker_done for task ${taskId}, round ${currentRound}.` }
+            const startedAt = new Date().toISOString()
+            state.tasks[taskId] = { ...current, status, round, verifierSessionId: callSession, verifierAgent: callerAgent, verifierStartedAt: startedAt, updatedAt: startedAt }
+            state.sessionAttribution[callSession] = { taskId, round, role: "verifier", agent: callerAgent, model: callerInfo?.model ?? null, parentId: callerInfo?.parentID ?? null, startedAt, status: "verifier_active", workerCommitSha: current.executionReceipt?.commitSha ?? null }
+          } else {
+            if (callerAgent !== "team/verifier") return { content: `Error: ${callerAgent} cannot submit verification for task ${taskId}; expected team/verifier.` }
+            if (currentStatus !== "verifier_active" || current.verifierSessionId !== callSession || round !== currentRound) return { content: `Error: ${status} requires the active verifier session for task ${taskId}, round ${currentRound}.` }
+            const verification = input.verification
+            if (!verification || String(verification.status).toUpperCase() !== (status === "verified_pass" ? "PASS" : "FAIL") || Number(verification.round) !== round || String(verification.commitSha || "").toLowerCase() !== String(current.executionReceipt?.commitSha || "").toLowerCase()) {
+              return { content: "Error: verification receipt must match status, round, and worker commitSha." }
+            }
+            const passedChecks = Number(verification.passedChecks)
+            const totalChecks = Number(verification.totalChecks)
+            const fatalFindings = Array.isArray(verification.fatalFindings) ? verification.fatalFindings : []
+            if (!Number.isInteger(passedChecks) || !Number.isInteger(totalChecks) || totalChecks < 1 || passedChecks < 0 || passedChecks > totalChecks) return { content: "Error: verification receipt has invalid check counts." }
+            if (status === "verified_pass" && (passedChecks !== totalChecks || fatalFindings.length > 0)) return { content: "Error: verified_pass requires every check to pass and no fatal findings." }
+            if (status === "verified_fail" && passedChecks === totalChecks && fatalFindings.length === 0) return { content: "Error: verified_fail requires a failed check or fatal finding." }
+            if (status === "verified_fail" && !clean(input.feedback, 500).trim()) return { content: "Error: verified_fail requires actionable feedback for the next round." }
+            const expectedReportPath = `verify/report-${taskId}-round-${round}.json`
+            if (verification.reportPath !== expectedReportPath) return { content: `Error: verification reportPath must be ${expectedReportPath}.` }
+            const reportFile = join(run, expectedReportPath)
+            try {
+              refuseSymlink(reportFile)
+              const st = lstatSync(reportFile)
+              if (st.isSymbolicLink() || !st.isFile()) return { content: "Error: verification report must be a regular file, not a symlink." }
+            } catch { return { content: `Error: verification report is missing: ${expectedReportPath}` } }
+            const report = readJson<any>(reportFile, undefined)
+            if (!report || report.taskId !== taskId || Number(report.round) !== round || String(report.status).toUpperCase() !== String(verification.status).toUpperCase() || String(report.commitSha || "").toLowerCase() !== String(current.executionReceipt?.commitSha || "").toLowerCase() || Number(report.passedChecks) !== passedChecks || Number(report.totalChecks) !== totalChecks || !Array.isArray(report.checks) || report.checks.length !== totalChecks || JSON.stringify(report.fatalFindings || []) !== JSON.stringify(fatalFindings)) {
+              return { content: "Error: verification report does not match the submitted verification receipt." }
+            }
+            const actualPassed = report.checks.filter((c: any) => c?.passed === true).length
+            if (actualPassed !== passedChecks) return { content: "Error: verification report passedChecks does not match its check results." }
+            const verificationReceipt = { status: String(verification.status).toUpperCase(), passedChecks, totalChecks, fatalFindings, reportPath: expectedReportPath, commitSha: String(current.executionReceipt.commitSha).toLowerCase(), round, sessionId: callSession, agent: callerAgent }
+            const storedStatus = status === "verified_fail" && round >= maxRounds ? "blocked" : status
+            const finishedAt = new Date().toISOString()
+            const attribution = state.sessionAttribution[callSession] ?? { taskId, round, role: "verifier", agent: callerAgent, startedAt: current.verifierStartedAt ?? null }
+            const elapsedMs = attribution.startedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(attribution.startedAt)) : null
+            state.sessionAttribution[callSession] = { ...attribution, finishedAt, elapsedMs, status: storedStatus, workerCommitSha: current.executionReceipt?.commitSha ?? null }
+            state.tasks[taskId] = { ...current, status: storedStatus, round, verification: verificationReceipt, verificationReceipt, verificationReceiptKey: fingerprint(input.verification), feedback: status === "verified_fail" ? clean(input.feedback, 500) : null, verifierFinishedAt: finishedAt, verifierElapsedMs: elapsedMs, updatedAt: finishedAt }
+            status = storedStatus
           }
 
-          state.tasks[taskId] = {
-            ...current,
-            status,
-            round,
-            ...(input.branch ? { branch: clean(input.branch, 120) } : {}),
-            ...(input.worktree ? { worktree: clean(input.worktree, 200) } : {}),
-            ...(input.summary ? { summary: clean(input.summary, 300) } : {}),
-            ...(input.feedback ? { feedback: clean(input.feedback, 500) } : {}),
-            ...(input.verification ? { verification: input.verification } : {}),
-            updatedAt: new Date().toISOString(),
-          }
-
-          const allTasks = Object.values(state.tasks) as any[]
-          const allPassed = allTasks.every((t) => t.status === "verified_pass")
-          const anyActive = allTasks.some((t) => t.status === "worker_active" || t.status === "verifier_active")
+          const taskStates = plan.tasks.map((t: any) => state.tasks[t.id] || { status: "pending" })
+          const allPassed = taskStates.every((t: any) => t.status === "verified_pass" || t.status === "pass")
           if (allPassed) {
-            const auditFile = join(run, "verify", "security-audit.json")
-            const audit = existsSync(auditFile) ? readJson<any>(auditFile, undefined) : undefined
-            state.phase = audit?.status === "PASS" ? "MERGE" : "SECURITY_AUDIT"
-          } else if (!anyActive && allTasks.some((t) => t.status === "blocked")) {
+            state.phase = "TASK_AUDIT"
+          } else if (taskStates.some((t: any) => t.status === "blocked") && taskStates.every((t: any) => ["verified_pass", "pass", "blocked"].includes(String(t.status)))) {
             state.phase = "PRESENT_PARTIAL"
           }
-
           state.updatedAt = new Date().toISOString()
           writeJson(stateFile, state)
-
-          // Actor precedence (best-effort, fail-open): explicit input.agent, then the
-          // calling session's agent, then the plan-declared agent. clean() runs in appendEvent too.
-          const explicitAgent = typeof input.agent === "string" ? clean(input.agent, 64).trim() : ""
-          const callerAgent = explicitAgent ? undefined : await deriveCallerAgent(ctx, run, callSession)
-          const planAgent = def?.agent ? clean(def.agent, 64) : undefined
-          const recordedAgent = explicitAgent || callerAgent || planAgent || null
-
-          // Log what actually landed in state.json (post-normalisation, post-coercion).
-          await appendEvent(run, {
-            event: "task_transition",
-            sessionId: basename(run),
-            taskId,
-            from: fromStatus,
-            to: status,
-            round,
-            agent: recordedAgent,
-            branch: input.branch ?? current.branch ?? null,
-            worktree: input.worktree ?? current.worktree ?? null,
-            phase: state.phase ?? null,
-          })
-
-          return {
-            // SEC-3: the branch is echoed to the caller, so it is sanitised like every other field.
-            content: `Task ${taskId} updated: status=${status}, round=${round}${input.branch ? `, branch=${clean(input.branch, 120)}` : ""}${status === "blocked" ? " (BLOCKED: max rounds reached)" : ""}`,
-            taskId,
-            status,
-            round,
-          }
+          await appendEvent(run, { event: "task_transition", sessionId: basename(run), taskId, from: currentStatus, to: status, round, agent: callerAgent, model: callerInfo?.model ?? null, parentId: callerInfo?.parentID ?? null, childSessionId: callSession, elapsedMs: state.sessionAttribution[callSession]?.elapsedMs ?? null, branch: expectedBranch, worktree: input.worktree ?? current.worktree ?? null, phase: state.phase ?? null })
+          return { content: `Task ${taskId} updated: status=${status}, round=${round}, actor=${callerAgent}`, taskId, status, round }
         })
       },
     })
@@ -1512,12 +2111,15 @@ export async function registerTeamworkTools(ctx: any, root: string) {
     editor.add({
       name: "security_audit",
       description:
-        "Record the findings of team/security-auditor and enforce the pre-merge security gate. Writes verify/security-audit.json. If Critical or High findings exist, marks status as FAIL and blocks final merge.",
+        "Record task-scoped or run-scoped findings from team/security-auditor. Bound merge-authorizing reports to the exact Git branch and commit SHA; unbound legacy reports cannot authorize a merge. Task audit precedes each task merge; run audit follows all task merges.",
       input: {
         type: "object",
         properties: {
           sessionId: { type: "string" },
-          status: { type: "string", description: "PASS | FAIL" },
+          scope: { type: "string", description: "task | run; omit only for an unbound legacy report that cannot authorize a merge." },
+          taskId: { type: "string", description: "Required for scope=task." },
+          branch: { type: "string", description: "Exact audited Git branch for task/run scope." },
+          commitSha: { type: "string", description: "Exact 40-character audited commit SHA for task/run scope." },
           findings: {
             type: "array",
             items: {
@@ -1531,82 +2133,207 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               required: ["severity", "description"],
             },
           },
+          checks: { type: "array", items: { type: "object", properties: { id: { type: "string" }, status: { type: "string", description: "PASS | FAIL | UNSUPPORTED" }, required: { type: "boolean" }, evidence: { type: "object", properties: { path: { type: "string", description: "Relative path under verify/security-evidence/" }, sha256: { type: "string", description: "SHA-256 of the evidence artifact" } }, required: ["path", "sha256"], additionalProperties: false }, limitation: { type: "string" } }, required: ["id", "status", "evidence"], additionalProperties: false } },
+          limitations: { type: "array", items: { type: "string" } },
           summary: { type: "string", description: "Summary of the security audit." },
         },
-        required: ["status"],
+        required: ["checks"],
         additionalProperties: false,
       },
-      execute: async (input: any) => {
+      execute: async (input: any, context: any) => {
         const resolved = resolveRun(root, input?.sessionId)
         if (resolved.error) return { content: resolved.error }
         const run = resolved.run as string
+        const callerAgent = await deriveCallerAgent(ctx, run, context?.sessionID)
+        if (callerAgent !== "team/security-auditor") return { content: "Error: security audit receipt requires an authenticated team/security-auditor session." }
+        const callerInfo: any = await ctx.session.get({ sessionID: context.sessionID })
+        const rawScope = input.scope === undefined ? "unbound" : clean(input.scope, 16)
+        if (!["unbound", "task", "run"].includes(rawScope)) return { content: "Error: scope must be task or run; unbound is legacy-only." }
+        const scope = rawScope as "unbound" | "task" | "run"
+        const taskId = scope === "task" ? String(input.taskId || "") : undefined
+        if (scope === "task" && !isSafeTaskId(taskId)) return { content: "Error: task scope requires a valid taskId." }
+        const branch = typeof input.branch === "string" ? input.branch.trim() : ""
+        const commitSha = typeof input.commitSha === "string" ? input.commitSha.trim().toLowerCase() : ""
+        if (scope !== "unbound") {
+          if (!/^[a-f0-9]{40}$/.test(commitSha)) return { content: "Error: task/run audit requires an exact 40-character commitSha." }
+          const stateSnapshot = readJson<any>(join(run, "state.json"), undefined)
+          const planSnapshot = readJson<any>(join(run, "plan.dag.json"), undefined)
+          const taskDef = scope === "task" ? planSnapshot?.tasks?.find((t: any) => t?.id === taskId) : undefined
+          const expectedBranch = scope === "task" ? clean(taskDef?.branch || ("teamwork/" + basename(run) + "-" + taskId), 120) : "teamwork/base-" + basename(run)
+          if (branch !== expectedBranch) return { content: "Error: audit branch must be " + expectedBranch + "." }
+          if (!stateSnapshot || stateSnapshot.mergeGateVersion !== 1) return { content: "Error: run lacks merge-gate baseline; this audit cannot authorize a merge." }
+          if (scope === "task") {
+            const taskState = stateSnapshot.tasks?.[taskId || ""]
+            if (taskState?.status !== "verified_pass") return { content: "Error: task-scoped audit requires task status verified_pass." }
+            if (taskState.executionReceipt?.branch !== branch || taskState.executionReceipt?.commitSha !== commitSha || taskState.verificationReceipt?.commitSha !== commitSha) return { content: "Error: task audit SHA/branch does not match the execution and verification receipts." }
+          } else {
+            if (!Array.isArray(planSnapshot?.tasks) || !planSnapshot.tasks.every((t: any) => { const taskState = stateSnapshot.tasks?.[t.id] || {}; const taskBranch = clean(t.branch || ("teamwork/" + basename(run) + "-" + t.id), 120); const taskSha = String(taskState.executionReceipt?.commitSha || "").toLowerCase(); return taskState.status === "verified_pass" && taskMergeReceiptValid(run, stateSnapshot, t.id, taskBranch, taskSha) })) return { content: "Error: run-scoped audit requires every verified task to have an accepted merge receipt." }
+          }
+          const worktreesBaseResult = resolveWorktreesBase(root, process.env.TEAMWORK_WORKTREES_DIR)
+          if (worktreesBaseResult.error) return { content: "Error: " + worktreesBaseResult.error }
+          const auditWorktree = join(worktreesBaseResult.base as string, basename(run), scope === "task" ? taskId as string : "sentinel")
+          if (!existsSync(auditWorktree)) return { content: "Error: audited " + scope + " worktree is missing." }
+          try {
+            const actualBranch = gitText(auditWorktree, ["branch", "--show-current"])
+            const actualHead = gitText(auditWorktree, ["rev-parse", "HEAD"])
+            const dirty = gitText(auditWorktree, ["status", "--porcelain", "--untracked-files=all"])
+            if (actualBranch !== branch || actualHead !== commitSha) return { content: "Error: audited worktree branch/HEAD does not match the supplied branch and commitSha." }
+            if (dirty) return { content: "Error: security audit requires a clean audited worktree." }
+          } catch { return { content: "Error: unable to verify audited Git worktree." } }
+        }
         const verifyDir = join(run, "verify")
         mkdirSync(verifyDir, { recursive: true })
-        const auditFile = join(verifyDir, "security-audit.json")
+        const auditFile = scope === "task" ? join(verifyDir, "security-audit-task-" + taskId + ".json") : join(verifyDir, "security-audit.json")
 
         const findings = Array.isArray(input.findings) ? input.findings : []
+        const checks = Array.isArray(input.checks) ? input.checks : []
+        const requiredCheckIds = ["filesystem-write-boundary", "shell-command-boundary", "network-boundary", "worktree-path-boundary", "permission-hook"]
+        const ids = checks.map((c: any) => clean(c.id, 64))
+        const checkIds = new Set(ids)
+        const missingChecks = requiredCheckIds.filter((id) => !checkIds.has(id))
+        const duplicateChecks = [...new Set(ids.filter((id: string, index: number) => ids.indexOf(id) !== index))]
+        const unknownChecks = ids.filter((id: string) => !requiredCheckIds.includes(id))
+        const evidenceDir = join(verifyDir, "security-evidence")
+        const invalidEvidence: string[] = []
+        for (const c of checks) {
+          const id = clean(c.id, 64)
+          const statusValue = String(c.status).toUpperCase()
+          const evidence = c.evidence
+          if (!evidence || typeof evidence !== "object" || typeof evidence.path !== "string" || !/^[a-f0-9]{64}$/i.test(String(evidence.sha256 || ""))) {
+            invalidEvidence.push(id || "<missing-id>")
+            continue
+          }
+          const rel = String(evidence.path).replace(/\\/g, "/")
+          if (!rel.startsWith("verify/security-evidence/") || rel.split("/").some((part: string) => part === ".." || part === "")) {
+            invalidEvidence.push(id || "<missing-id>")
+            continue
+          }
+          const artifact = resolve(run, rel)
+          const contained = relative(evidenceDir, artifact)
+          if (!contained || contained.startsWith("..") || isAbsolute(contained)) {
+            invalidEvidence.push(id || "<missing-id>")
+            continue
+          }
+          try {
+            const st = lstatSync(artifact)
+            if (st.isSymbolicLink() || !st.isFile()) throw new Error("not a regular file")
+            const realEvidenceDir = realpathSync(evidenceDir)
+            const realArtifact = realpathSync(artifact)
+            const realRel = relative(realEvidenceDir, realArtifact)
+            if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) throw new Error("artifact escapes evidence dir")
+            const bytes = readFileSync(artifact)
+            const digest = createHash("sha256").update(bytes).digest("hex")
+            if (digest.toLowerCase() !== String(evidence.sha256).toLowerCase()) throw new Error("SHA-256 mismatch")
+            const proof = JSON.parse(bytes.toString("utf8"))
+            if (proof.checkId !== id || String(proof.status).toUpperCase() !== statusValue || !proof.method || !proof.result) throw new Error("evidence metadata mismatch")
+            if (statusValue === "PASS" && proof.result !== "PASS") throw new Error("PASS lacks a passing evidence result")
+            if (statusValue === "FAIL" && proof.result !== "FAIL") throw new Error("FAIL lacks a failing evidence result")
+            if (statusValue === "UNSUPPORTED" && proof.result !== "UNSUPPORTED") throw new Error("unsupported status lacks matching evidence")
+          } catch { invalidEvidence.push(id || "<missing-id>") }
+        }
+        const invalidChecks = checks.filter((c: any) => !["PASS", "FAIL", "UNSUPPORTED"].includes(String(c.status).toUpperCase()) || !c.evidence || typeof c.evidence !== "object")
         const counts = {
           critical: findings.filter((f: any) => String(f.severity).toLowerCase() === "critical").length,
           high: findings.filter((f: any) => String(f.severity).toLowerCase() === "high").length,
           medium: findings.filter((f: any) => String(f.severity).toLowerCase() === "medium").length,
           low: findings.filter((f: any) => String(f.severity).toLowerCase() === "low").length,
         }
-
-        let status = clean(input.status, 16).toUpperCase()
-        if (counts.critical > 0 || counts.high > 0) {
-          status = "FAIL"
-        }
+        const failedChecks = checks.filter((c: any) => String(c.status).toUpperCase() === "FAIL")
+        const requiredUnsupported = checks.filter((c: any) => requiredCheckIds.includes(clean(c.id, 64)) && String(c.status).toUpperCase() !== "PASS")
+        const invalidFindings = findings.filter((f: any) => !["critical", "high", "medium", "low"].includes(String(f.severity).toLowerCase()) || !String(f.description || "").trim())
+        const status = counts.critical > 0 || counts.high > 0 || failedChecks.length > 0 || requiredUnsupported.length > 0 || missingChecks.length > 0 || duplicateChecks.length > 0 || unknownChecks.length > 0 || invalidChecks.length > 0 || invalidEvidence.length > 0 || invalidFindings.length > 0 ? "FAIL" : "PASS"
 
         const report = {
           sessionId: basename(run),
+          scope,
+          taskId: taskId ?? null,
+          branch: scope === "unbound" ? null : branch,
+          commitSha: scope === "unbound" ? null : commitSha,
           status,
           timestamp: new Date().toISOString(),
+          checkedBy: { agent: callerAgent, sessionId: context.sessionID, model: callerInfo?.model ?? null, parentId: callerInfo?.parentID ?? null },
           severityCounts: counts,
+          checkSummary: { total: checks.length, failed: failedChecks.length, missing: missingChecks, duplicate: duplicateChecks, unknown: unknownChecks, invalidEvidence, invalidFindings: invalidFindings.length, requiredUnsupported: requiredUnsupported.map((c: any) => clean(c.id, 64)) },
+          checks: checks.map((c: any) => ({ id: clean(c.id, 64), status: String(c.status).toUpperCase(), required: requiredCheckIds.includes(clean(c.id, 64)) || c.required !== false, evidence: { path: clean(c.evidence?.path, 240), sha256: clean(c.evidence?.sha256, 64) }, limitation: c.limitation ? clean(c.limitation, 300) : null })),
+          limitations: Array.isArray(input.limitations) ? input.limitations.map((x: any) => clean(x, 300)).slice(0, 40) : [],
           summary: input.summary ? clean(input.summary, 500) : "",
-          findings: findings.map((f: any) => ({
-            id: clean(f.id || "", 32),
-            severity: clean(f.severity, 16),
-            location: clean(f.location || "", 120),
-            description: clean(f.description, 300),
-          })),
+          findings: findings.map((f: any) => ({ id: clean(f.id || "", 32), severity: clean(f.severity, 16), location: clean(f.location || "", 120), description: clean(f.description, 300) })),
         }
         writeJson(auditFile, report)
 
         const stateFile = join(run, "state.json")
-        const state = readJson<any>(stateFile, undefined)
+        let state = readJson<any>(stateFile, undefined)
         if (state) {
-          if (status === "PASS") {
-            state.phase = "MERGE"
-          } else {
-            // Append critical/high findings to pitfalls so they become known
+          if (status === "PASS" && scope !== "unbound") {
+            const reportHash = fileSha256(auditFile)
+            await withFileLock(stateFile, async () => {
+              const latest = readJson<any>(stateFile, undefined)
+              if (!latest || latest.mergeGateVersion !== 1) return
+              const receipt = {
+                scope,
+                taskId: taskId ?? null,
+                branch,
+                commitSha,
+                status: "PASS",
+                path: relative(run, auditFile).replace(/\\\\/g, "/"),
+                sha256: reportHash,
+                checkedBy: callerAgent,
+                actorSessionId: context.sessionID,
+                timestamp: report.timestamp,
+              }
+              if (scope === "task") {
+                latest.taskAuditReceipts = nullMap(latest.taskAuditReceipts)
+                latest.taskAuditReceipts[taskId as string] = receipt
+                latest.phase = "TASK_MERGE"
+              } else {
+                latest.runAuditReceipt = receipt
+                latest.phase = "FINAL_MERGE"
+              }
+              latest.updatedAt = new Date().toISOString()
+              writeJson(stateFile, latest)
+              Object.assign(state, latest)
+            })
+          } else if (status === "FAIL") {
             for (const f of findings) {
               if (["critical", "high"].includes(String(f.severity).toLowerCase())) {
-                const line = `- [security] ${clean(f.severity, 16).toUpperCase()}: ${clean(f.description, 160)}${f.location ? ` at ${clean(f.location, 64)}` : ""}\n`
+                const line = "- [security] " + clean(f.severity, 16).toUpperCase() + ": " + clean(f.description, 160) + (f.location ? " at " + clean(f.location, 64) : "") + "\n"
                 appendFileSync(join(run, "pitfalls.md"), line)
               }
             }
+            await withFileLock(stateFile, async () => {
+              const latest = readJson<any>(stateFile, undefined)
+              if (!latest) return
+              latest.phase = "BLOCKED_BY_SECURITY"
+              latest.updatedAt = new Date().toISOString()
+              writeJson(stateFile, latest)
+              Object.assign(state, latest)
+            })
+          } else if (scope === "unbound" && status === "PASS") {
+            // Legacy unbound PASS is informational only; it cannot change phase or authorize a merge.
           }
-          state.updatedAt = new Date().toISOString()
-          writeJson(stateFile, state)
         }
 
         await appendEvent(run, {
           event: "security_audit",
           sessionId: basename(run),
           to: status,
+          agent: callerAgent,
+          model: callerInfo?.model ?? null,
+          parentId: callerInfo?.parentID ?? null,
+          childSessionId: context.sessionID,
           phase: state?.phase ?? null,
         })
 
         if (status === "FAIL") {
           return {
-            content: `SECURITY AUDIT FAILED: ${counts.critical} Critical, ${counts.high} High, ${counts.medium} Medium findings. Final merge is BLOCKED until remediated.\nReport saved to: ${auditFile}`,
+            content: "SECURITY AUDIT FAILED (" + scope + "): " + counts.critical + " Critical, " + counts.high + " High, " + counts.medium + " Medium findings. Merge remains BLOCKED until remediated.\nReport saved to: " + auditFile,
             status: "FAIL",
             reportPath: auditFile,
           }
         }
 
         return {
-          content: `SECURITY AUDIT PASSED: ${findings.length} findings (${counts.medium} Medium, ${counts.low} Low, 0 High/Critical). Final merge is APPROVED.\nReport saved to: ${auditFile}`,
+          content: (scope === "task" ? "TASK SECURITY AUDIT PASSED for " + taskId + "; task is ready for Sentinel merge." : scope === "run" ? "RUN SECURITY AUDIT PASSED; Sentinel base is ready for final merge." : "UNBOUND SECURITY AUDIT PASSED; this legacy report does not authorize a merge.") + "\nReport saved to: " + auditFile,
           status: "PASS",
           reportPath: auditFile,
         }
@@ -1615,254 +2342,364 @@ export async function registerTeamworkTools(ctx: any, root: string) {
 
     editor.add({
       name: "worktree",
-      description:
-        "Deterministic git worktree manager for Teamwork runs: setup, diff, merge, resolve, and cleanup. Prevents in-repo nesting and isolates worker branches.",
+      description: "Secure Teamwork worktree manager. Task merge requires authenticated Sentinel, verified_pass receipts, task-scoped audit bound to branch SHA, and merged dependencies. final_merge requires all task merge receipts, a run-scoped audit bound to Sentinel HEAD, and an unchanged clean original branch. Replays are idempotent.",
       input: {
         type: "object",
         properties: {
           sessionId: { type: "string" },
-          action: {
-            type: "string",
-            description: "setup | diff | merge | resolve | cleanup",
-          },
-          role: {
-            type: "string",
-            description: "Role for setup action: sentinel | worker | verifier",
-          },
-          taskId: {
-            type: "string",
-            description: "Task ID (required for worker/verifier setup, diff, merge, and resolve)",
-          },
-          commitMessage: {
-            type: "string",
-            description: "Commit message for resolve action",
-          },
+          action: { type: "string", enum: ["setup", "diff", "merge", "resolve", "final_merge", "cleanup"] },
+          role: { type: "string", enum: ["sentinel", "worker", "verifier"] },
+          taskId: { type: "string" },
+          commitMessage: { type: "string" },
         },
         required: ["action"],
         additionalProperties: false,
       },
-      execute: async (input: any) => {
+      execute: async (input: any, context: any) => {
         const resolved = resolveRun(root, input?.sessionId)
         if (resolved.error) return { content: resolved.error }
         const run = resolved.run as string
         const runId = basename(run)
-
-        const action = clean(input.action, 16)
-        // SEC-1: validate at the entry point, before any path or branch is built.
-        // Raw value is checked (not clean()ed) so nothing is silently truncated.
-        const rawTaskId = input.taskId ? String(input.taskId) : undefined
-        if (rawTaskId !== undefined && !isSafeTaskId(rawTaskId)) {
-          return { content: `refused: invalid task id "${clean(rawTaskId, 32)}" (must be a single segment matching ${TASK_ID})` }
-        }
+        const action = clean(input.action, 24)
+        const rawTaskId = input.taskId === undefined ? undefined : String(input.taskId)
+        if (rawTaskId !== undefined && !isSafeTaskId(rawTaskId)) return { content: "refused: invalid task id " + clean(rawTaskId, 32) }
         const taskId = rawTaskId
-
-        const worktreesBase = process.env.TEAMWORK_WORKTREES_DIR
-          ? process.env.TEAMWORK_WORKTREES_DIR
-          : join(root, "..", ".teamwork-worktrees")
+        const mutating = ["setup", "merge", "resolve", "final_merge", "cleanup"].includes(action)
+        const callerAgent = await deriveCallerAgent(ctx, run, context?.sessionID)
+        if (mutating && callerAgent !== "team/sentinel") return { content: "Error: only the authenticated Sentinel session may perform worktree mutations." }
+        const worktreesBaseResult = resolveWorktreesBase(root, process.env.TEAMWORK_WORKTREES_DIR)
+        if (worktreesBaseResult.error) return { content: worktreesBaseResult.error }
+        const worktreesBase = worktreesBaseResult.base as string
         const runWorktreesDir = join(worktreesBase, runId)
-        const baseBranch = `teamwork/base-${runId}`
-
+        const baseBranch = "teamwork/base-" + runId
+        const sentinelDir = join(runWorktreesDir, "sentinel")
+        const stateFile = join(run, "state.json")
+        const planFile = join(run, "plan.dag.json")
         const execGit = (args: string[], cwd = root) => {
-          try {
-            return {
-              stdout: execFileSync("git", args, { cwd, encoding: "utf8", timeout: 15000, stdio: ["pipe", "pipe", "pipe"] }).trim(),
-              code: 0,
-            }
-          } catch (e: any) {
-            return {
-              stdout: String(e.stdout ?? "").trim(),
-              stderr: String(e.stderr ?? e.message ?? "").trim(),
-              code: typeof e.status === "number" ? e.status : 1,
-            }
-          }
+          try { return { stdout: execFileSync("git", args, { cwd, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }).trim(), code: 0, stderr: "" } }
+          catch (e: any) { return { stdout: String(e.stdout ?? "").trim(), stderr: String(e.stderr ?? e.message ?? "").trim(), code: typeof e.status === "number" ? e.status : 1 } }
         }
-
         const isGit = execGit(["rev-parse", "--is-inside-work-tree"])
-        if (isGit.code !== 0) {
-          return { content: "Skipped worktree operation: current directory is not a git repository." }
+        if (isGit.code !== 0) return { content: "Skipped worktree operation: current directory is not a git repository." }
+        const loadRun = () => ({ state: readJson<any>(stateFile, undefined), plan: readJson<any>(planFile, undefined) })
+        const checkOriginalBaseline = (state: any) => {
+          if (!state || state.mergeGateVersion !== 1) return "run lacks secure merge-gate metadata; create a new run before using merge actions."
+          if (!state.originalClean || !state.originalBranch || !state.originalHead) return "run was not planned from a clean Git branch; final merge is disabled."
+          try {
+            const branch = gitText(root, ["branch", "--show-current"])
+            const head = gitText(root, ["rev-parse", "HEAD"]).toLowerCase()
+            const dirty = externalGitStatus(root, runId)
+            if (branch !== state.originalBranch || head !== String(state.originalHead).toLowerCase() || dirty) return "original branch, HEAD, or clean working-tree baseline changed since planning."
+          } catch { return "unable to verify original branch/HEAD baseline." }
+          return null
         }
+        const getTaskDef = (plan: any, id: string) => Array.isArray(plan?.tasks) ? plan.tasks.find((t: any) => t?.id === id) : undefined
+        const getTaskBranch = (def: any, id: string) => clean(def?.branch || ("teamwork/" + runId + "-" + id), 120)
+        const taskWorktreeDir = (id: string) => join(runWorktreesDir, id)
 
         if (action === "setup") {
-          const role = clean(input.role || "worker", 16)
-          let targetDir: string
-          let branch: string
-
-          if (role === "sentinel") {
-            targetDir = join(runWorktreesDir, "sentinel")
-            branch = baseBranch
-            // SEC-1: containment must hold before ANY mkdir / rmSync / worktree add.
-            const escape = containmentError(runWorktreesDir, targetDir)
-            if (escape) return { content: escape }
-            const branchExists = execGit(["rev-parse", "--verify", branch]).code === 0
-            mkdirSync(dirname(targetDir), { recursive: true })
-            if (existsSync(targetDir)) {
-              const check = execGit(["rev-parse", "--is-inside-work-tree"], targetDir)
-              if (check.code !== 0) {
-                // rmSync only after re-proving containment (defence in depth).
-                if (!containmentError(runWorktreesDir, targetDir)) {
-                  try { rmSync(targetDir, { recursive: true, force: true }) } catch {}
+          return await withFileLock(stateFile, async () => {
+            const loaded = loadRun()
+            const state = loaded.state
+            const plan = loaded.plan
+            if (!state || !Array.isArray(plan?.tasks)) return { content: "Error: missing valid plan/state for run." }
+            const baselineError = checkOriginalBaseline(state)
+            if (baselineError) return { content: "Error: " + baselineError }
+            const role = clean(input.role || "worker", 16)
+            if (!["sentinel", "worker", "verifier"].includes(role)) return { content: "Error: role must be sentinel, worker, or verifier." }
+            if (role === "sentinel") {
+              const escape = containmentError(runWorktreesDir, sentinelDir)
+              if (escape) return { content: escape }
+              const branchExists = execGit(["rev-parse", "--verify", baseBranch]).code === 0
+              mkdirSync(dirname(sentinelDir), { recursive: true })
+              if (existsSync(sentinelDir)) {
+                const check = execGit(["rev-parse", "--is-inside-work-tree"], sentinelDir)
+                if (check.code === 0) {
+                  const actualBranch = execGit(["branch", "--show-current"], sentinelDir).stdout
+                  if (actualBranch !== baseBranch) return { content: "Error: existing Sentinel worktree is on unexpected branch " + actualBranch }
+                } else {
+                  if (containmentError(runWorktreesDir, sentinelDir)) return { content: "Error: refusing unsafe Sentinel worktree cleanup." }
+                  try { rmSync(sentinelDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
+                  execGit(["worktree", "prune"])
                 }
-                execGit(["worktree", "prune"])
               }
-            }
-            if (!existsSync(targetDir)) {
-              const res = branchExists
-                ? execGit(["worktree", "add", targetDir, branch])
-                : execGit(["worktree", "add", "-b", branch, targetDir])
-              if (res.code !== 0) {
-                return { content: `Error creating sentinel worktree: ${res.stderr || res.stdout}` }
+              if (!existsSync(sentinelDir)) {
+                const res = branchExists ? execGit(["worktree", "add", sentinelDir, baseBranch]) : execGit(["worktree", "add", "-b", baseBranch, sentinelDir, String(state.originalHead)])
+                if (res.code !== 0) return { content: "Error creating Sentinel worktree: " + (res.stderr || res.stdout) }
               }
+              return { content: "Sentinel worktree ready at " + sentinelDir + "\nBranch: " + baseBranch, worktreePath: sentinelDir, branch: baseBranch, baseBranch }
             }
-            return {
-              content: `Sentinel worktree ready at: ${targetDir}\nBranch: ${branch}`,
-              worktreePath: targetDir,
-              branch,
-              baseBranch,
-            }
-          } else {
             if (!taskId) return { content: "Error: taskId is required for worker/verifier setup." }
-            targetDir = join(runWorktreesDir, role === "verifier" ? `verifier-${taskId}` : taskId)
-            branch = `teamwork/${runId}-${taskId}`
-            // SEC-1: containment must hold before ANY mkdir / rmSync / worktree add.
+            const def = getTaskDef(plan, taskId)
+            if (!def) return { content: "Error: task " + taskId + " is not in the run plan." }
+            if (!existsSync(sentinelDir)) return { content: "Error: set up the Sentinel worktree before worker worktrees." }
+            const sentinelActualBranch = execGit(["branch", "--show-current"], sentinelDir).stdout
+            if (sentinelActualBranch !== baseBranch) return { content: "Error: Sentinel worktree is not on " + baseBranch }
+            const deps = Array.isArray(def.dependsOn) ? def.dependsOn : []
+            for (const dep of deps) {
+              const depDef = getTaskDef(plan, dep)
+              const depState = state.tasks?.[dep] || {}
+              const depBranch = getTaskBranch(depDef, dep)
+              const depSha = String(depState.executionReceipt?.commitSha || "").toLowerCase()
+              if (depState.status !== "verified_pass" || !taskMergeReceiptValid(run, state, dep, depBranch, depSha)) return { content: "Error: dependency " + dep + " must be verified and merged before setting up " + taskId + "." }
+            }
+            const branch = getTaskBranch(def, taskId)
+            const targetDir = taskWorktreeDir(taskId)
+            if (role === "verifier") {
+              if (!existsSync(targetDir) || execGit(["rev-parse", "--is-inside-work-tree"], targetDir).code !== 0) return { content: "Error: verifier must inspect the existing worker worktree; no worker worktree exists for " + taskId }
+              return { content: "Verifier reuses the worker worktree at " + targetDir + "\nBranch: " + branch, worktreePath: targetDir, branch, baseBranch }
+            }
             const escape = containmentError(runWorktreesDir, targetDir)
             if (escape) return { content: escape }
-
-            const hasBase = execGit(["rev-parse", "--verify", baseBranch]).code === 0
-            const startPoint = hasBase ? baseBranch : "HEAD"
-
             mkdirSync(dirname(targetDir), { recursive: true })
             if (existsSync(targetDir)) {
               const check = execGit(["rev-parse", "--is-inside-work-tree"], targetDir)
-              if (check.code !== 0) {
-                // rmSync only after re-proving containment (defence in depth).
-                if (!containmentError(runWorktreesDir, targetDir)) {
-                  try { rmSync(targetDir, { recursive: true, force: true }) } catch {}
-                }
-                execGit(["worktree", "prune"])
+              if (check.code === 0) {
+                const actualBranch = execGit(["branch", "--show-current"], targetDir).stdout
+                if (actualBranch !== branch) return { content: "Error: existing task worktree is on unexpected branch " + actualBranch }
+                return { content: "Worker worktree already exists at " + targetDir + "\nBranch: " + branch, worktreePath: targetDir, branch, baseBranch }
               }
+              if (containmentError(runWorktreesDir, targetDir)) return { content: "Error: refusing unsafe task worktree cleanup." }
+              try { rmSync(targetDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
+              execGit(["worktree", "prune"])
             }
-            if (!existsSync(targetDir)) {
-              const branchExists = execGit(["rev-parse", "--verify", branch]).code === 0
-              const res = branchExists
-                ? execGit(["worktree", "add", targetDir, branch])
-                : execGit(["worktree", "add", "-b", branch, targetDir, startPoint])
-              if (res.code !== 0) {
-                return { content: `Error creating ${role} worktree: ${res.stderr || res.stdout}` }
-              }
-            }
-            return {
-              content: `${role} worktree ready at: ${targetDir}\nBranch: ${branch}\nBase: ${startPoint}`,
-              worktreePath: targetDir,
-              branch,
-              baseBranch: startPoint,
-            }
-          }
+            const startPoint = execGit(["rev-parse", "HEAD"], sentinelDir).stdout
+            const branchExists = execGit(["rev-parse", "--verify", branch]).code === 0
+            const res = branchExists ? execGit(["worktree", "add", targetDir, branch]) : execGit(["worktree", "add", "-b", branch, targetDir, startPoint])
+            if (res.code !== 0) return { content: "Error creating worker worktree: " + (res.stderr || res.stdout) }
+            return { content: "Worker worktree ready at " + targetDir + "\nBranch: " + branch + "\nBase: " + startPoint, worktreePath: targetDir, branch, baseBranch: startPoint }
+          })
         }
 
         if (action === "diff") {
           if (!taskId) return { content: "Error: taskId is required for diff." }
-          const branch = `teamwork/${runId}-${taskId}`
-          const hasBranch = execGit(["rev-parse", "--verify", branch]).code === 0
-          if (!hasBranch) {
-            return { content: `Error: branch "${branch}" not found.` }
-          }
-          const hasBase = execGit(["rev-parse", "--verify", baseBranch]).code === 0
-          const baseRef = hasBase ? baseBranch : "HEAD"
-          const diffRes = execGit(["diff", `${baseRef}..${branch}`])
-          const statRes = execGit(["diff", "--stat", `${baseRef}..${branch}`])
-
-          return {
-            content: `Diff for ${taskId} (${baseRef}..${branch}):\n${statRes.stdout || "No changes."}\n\n${diffRes.stdout || ""}`,
-            hasChanges: diffRes.stdout.length > 0,
-            stat: statRes.stdout,
-          }
+          const loaded = loadRun()
+          const def = getTaskDef(loaded.plan, taskId)
+          if (!def) return { content: "Error: task " + taskId + " is not in the run plan." }
+          const branch = getTaskBranch(def, taskId)
+          if (execGit(["rev-parse", "--verify", branch]).code !== 0) return { content: "Error: branch " + branch + " not found." }
+          if (execGit(["rev-parse", "--verify", baseBranch]).code !== 0) return { content: "Error: Sentinel base branch " + baseBranch + " not found." }
+          const diffRes = execGit(["diff", baseBranch + ".." + branch])
+          const statRes = execGit(["diff", "--stat", baseBranch + ".." + branch])
+          return { content: "Diff for " + taskId + " (" + baseBranch + ".." + branch + "):\n" + (statRes.stdout || "No changes.") + "\n\n" + diffRes.stdout, hasChanges: diffRes.stdout.length > 0, stat: statRes.stdout }
         }
 
         if (action === "merge") {
           if (!taskId) return { content: "Error: taskId is required for merge." }
-          const branch = `teamwork/${runId}-${taskId}`
-          const sentinelDir = join(runWorktreesDir, "sentinel")
-          const targetCwd = existsSync(sentinelDir) ? sentinelDir : root
-
-          const mergeRes = execGit(["merge", "--no-ff", branch, "-m", `Merge task ${taskId} (${branch})`], targetCwd)
-          if (mergeRes.code !== 0) {
-            const conflictingFiles = mergeRes.stdout
-              .split("\n")
-              .filter((l) => l.includes("CONFLICT"))
-              .map((l) => clean(l.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
-
-            const oursDiff = execGit(["diff", `${branch}...${baseBranch}`], targetCwd).stdout
-            const theirsDiff = execGit(["diff", `${baseBranch}...${branch}`], targetCwd).stdout
-
-            execGit(["merge", "--abort"], targetCwd)
-
-            const synDir = join(run, "synthesis")
-            mkdirSync(synDir, { recursive: true })
-            const conflictFile = join(synDir, `conflict-${taskId}.json`)
-            const conflictArtifact = {
-              taskId,
-              sessionId: runId,
-              baseBranch,
-              incomingBranch: branch,
-              conflictingFiles,
-              diffOurs: oursDiff.slice(0, 10000),
-              diffTheirs: theirsDiff.slice(0, 10000),
-              timestamp: new Date().toISOString(),
+          return await withFileLock(stateFile, async () => {
+            const loaded = loadRun()
+            const state = loaded.state
+            const plan = loaded.plan
+            if (!state || !Array.isArray(plan?.tasks) || state.mergeGateVersion !== 1) return { content: "Error: secure merge requires a new run with merge-gate metadata." }
+            const def = getTaskDef(plan, taskId)
+            if (!def) return { content: "Error: task " + taskId + " is not in the run plan." }
+            const taskState = state.tasks?.[taskId] || {}
+            if (taskState.status !== "verified_pass") return { content: "Error: task merge requires status verified_pass; current status is " + String(taskState.status || "pending") + "." }
+            const branch = getTaskBranch(def, taskId)
+            const execution = taskState.executionReceipt
+            const verification = taskState.verificationReceipt
+            const commitSha = String(execution?.commitSha || "").toLowerCase()
+            if (execution?.branch !== branch || !/^[a-f0-9]{40,64}$/.test(commitSha) || verification?.commitSha !== commitSha || verification?.status !== "PASS") return { content: "Error: execution and verification receipts must agree on the task branch and commit SHA." }
+            let branchHead = ""
+            try { branchHead = gitText(root, ["rev-parse", "--verify", branch + "^{commit}"]).toLowerCase() } catch {}
+            if (branchHead !== commitSha) return { content: "Error: task branch tip changed after verification; re-verify and re-audit the new SHA." }
+            if (!auditReceiptValid(run, state, "task", taskId, branch, commitSha)) return { content: "Error: task-scoped security audit is missing, stale, or not bound to this exact branch SHA." }
+            const deps = Array.isArray(def.dependsOn) ? def.dependsOn : []
+            for (const dep of deps) {
+              const depDef = getTaskDef(plan, dep)
+              const depState = state.tasks?.[dep] || {}
+              const depBranch = getTaskBranch(depDef, dep)
+              const depSha = String(depState.executionReceipt?.commitSha || "").toLowerCase()
+              if (depState.status !== "verified_pass" || !taskMergeReceiptValid(run, state, dep, depBranch, depSha)) return { content: "Error: dependency " + dep + " must have an accepted merge receipt before " + taskId + " can merge." }
             }
-            writeJson(conflictFile, conflictArtifact)
-
-            return {
-              content: `MERGE CONFLICT for task ${taskId} into ${baseBranch}:\n${conflictingFiles.join("\n") || mergeRes.stderr || mergeRes.stdout}\n\nConflict artifact generated at: ${conflictFile}\n(Merge was aborted; worktree remains clean. Sentinel should dispatch team/synthesizer to resolve conflict.)`,
-              conflict: true,
-              conflictArtifact: conflictFile,
-              conflictingFiles,
-              output: mergeRes.stdout,
+            if (!existsSync(sentinelDir)) return { content: "Error: Sentinel worktree is missing; setup must complete before task merge." }
+            if (execGit(["branch", "--show-current"], sentinelDir).stdout !== baseBranch) return { content: "Error: Sentinel worktree is not on the expected base branch." }
+            const sentinelDirty = execGit(["status", "--porcelain", "--untracked-files=all"], sentinelDir).stdout
+            if (sentinelDirty) return { content: "Error: Sentinel worktree must be clean before merging a task." }
+            const sentinelHeadBefore = execGit(["rev-parse", "HEAD"], sentinelDir).stdout.toLowerCase()
+            const mergeBase = execGit(["merge-base", branch, baseBranch]).stdout.toLowerCase()
+            if (!mergeBase || !gitIsAncestor(root, mergeBase, sentinelHeadBefore)) return { content: "Error: task branch does not descend from the current Sentinel history; rebase and re-verify before merge." }
+            state.taskMergeReceipts = nullMap(state.taskMergeReceipts)
+            const existingReceipt = state.taskMergeReceipts[taskId]
+            if (existingReceipt) {
+              if (taskMergeReceiptValid(run, state, taskId, branch, commitSha)) return { content: "Task " + taskId + " merge replay accepted; existing receipt is valid.", merged: true, idempotent: true, receipt: existingReceipt }
+              return { content: "Error: existing task merge receipt is stale or mismatched; refusing a second terminal effect." }
             }
-          }
-
-          return {
-            content: `Successfully merged ${branch} into ${baseBranch}.\n${mergeRes.stdout}`,
-            conflict: false,
-            merged: true,
-          }
+            if (gitIsAncestor(root, commitSha, sentinelHeadBefore)) {
+              const recovered = { status: "MERGED", taskId, branch, commitSha, sentinelBranch: baseBranch, sentinelHeadBefore, sentinelHeadAfter: sentinelHeadBefore, auditSha256: state.taskAuditReceipts[taskId].sha256, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString(), recoveredAfterCrash: true }
+              state.taskMergeReceipts[taskId] = recovered
+              state.phase = "TASK_MERGE"
+              state.updatedAt = new Date().toISOString()
+              writeJson(stateFile, state)
+              await appendEvent(run, { event: "task_merged", sessionId: runId, taskId, branch, commitSha, sentinelHead: sentinelHeadBefore, recoveredAfterCrash: true, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+              return { content: "Recovered task merge receipt after replay; task commit was already present in Sentinel base.", merged: true, idempotent: true, receipt: recovered }
+            }
+            const mergeRes = execGit(["merge", "--no-ff", branch, "-m", "Merge task " + taskId + " (" + branch + ")"], sentinelDir)
+            if (mergeRes.code !== 0) {
+              const output = (mergeRes.stdout || "") + "\n" + (mergeRes.stderr || "")
+              const conflictingFiles = output.split("\n").filter((line) => line.includes("CONFLICT")).map((line) => clean(line.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
+              const oursDiff = execGit(["diff", baseBranch + "..." + branch], sentinelDir).stdout
+              const theirsDiff = execGit(["diff", branch + "..." + baseBranch], sentinelDir).stdout
+              execGit(["merge", "--abort"], sentinelDir)
+              const synDir = join(run, "synthesis")
+              mkdirSync(synDir, { recursive: true })
+              const conflictFile = join(synDir, "conflict-" + taskId + ".json")
+              const conflictArtifact = { taskId, sessionId: runId, baseBranch, incomingBranch: branch, commitSha, auditSha256: state.taskAuditReceipts[taskId].sha256, sentinelHeadBefore, conflictingFiles, diffOurs: oursDiff.slice(0, 10000), diffTheirs: theirsDiff.slice(0, 10000), timestamp: new Date().toISOString() }
+              writeJson(conflictFile, conflictArtifact)
+              return { content: "MERGE CONFLICT for task " + taskId + ": " + (conflictingFiles.join("\n") || output) + "\nConflict evidence: " + conflictFile + ". Sentinel must resolve this exact audited task before calling action=resolve.", conflict: true, conflictArtifact: conflictFile, conflictingFiles, output }
+            }
+            const sentinelHeadAfter = execGit(["rev-parse", "HEAD"], sentinelDir).stdout.toLowerCase()
+            if (!gitIsAncestor(root, commitSha, sentinelHeadAfter)) return { content: "Error: Git merge returned success but the audited task commit is not an ancestor of Sentinel HEAD; no receipt written." }
+            const receipt = { status: "MERGED", taskId, branch, commitSha, sentinelBranch: baseBranch, sentinelHeadBefore, sentinelHeadAfter, auditSha256: state.taskAuditReceipts[taskId].sha256, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString() }
+            state.taskMergeReceipts[taskId] = receipt
+            state.phase = "TASK_MERGE"
+            state.updatedAt = new Date().toISOString()
+            writeJson(stateFile, state)
+            await appendEvent(run, { event: "task_merged", sessionId: runId, taskId, branch, commitSha, sentinelHead: sentinelHeadAfter, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+            return { content: "Successfully merged audited task " + taskId + " into Sentinel base.", conflict: false, merged: true, receipt }
+          })
         }
 
         if (action === "resolve") {
           if (!taskId) return { content: "Error: taskId is required for resolve." }
-          const sentinelDir = join(runWorktreesDir, "sentinel")
-          const targetCwd = existsSync(sentinelDir) ? sentinelDir : root
-          const statusRes = execGit(["status", "--porcelain"], targetCwd)
-          if (!statusRes.stdout) {
-            return { content: `No modified files to commit for conflict resolution in ${sentinelDir}.` }
-          }
-          execGit(["add", "-A"], targetCwd)
-          const commitMsg = clean(input.commitMessage || `Resolve merge conflict for task ${taskId}`, 200)
-          const commitRes = execGit(["commit", "-m", commitMsg], targetCwd)
-          return {
-            content: `Committed conflict resolution for ${taskId}:\n${commitRes.stdout}`,
-            resolved: true,
-          }
+          return await withFileLock(stateFile, async () => {
+            const loaded = loadRun()
+            const state = loaded.state
+            const plan = loaded.plan
+            if (!state || !Array.isArray(plan?.tasks) || state.mergeGateVersion !== 1) return { content: "Error: secure conflict resolution requires merge-gate metadata." }
+            const def = getTaskDef(plan, taskId)
+            const taskState = state.tasks?.[taskId] || {}
+            const branch = getTaskBranch(def, taskId)
+            const commitSha = String(taskState.executionReceipt?.commitSha || "").toLowerCase()
+            if (!def || taskState.status !== "verified_pass" || !auditReceiptValid(run, state, "task", taskId, branch, commitSha)) return { content: "Error: conflict resolution requires a verified task and current task-scoped audit receipt." }
+            const currentReceipt = state.taskMergeReceipts?.[taskId]
+            if (currentReceipt && taskMergeReceiptValid(run, state, taskId, branch, commitSha)) return { content: "Conflict resolution replay accepted; task already has a valid merge receipt.", merged: true, idempotent: true, receipt: currentReceipt }
+            if (currentReceipt) return { content: "Error: existing task merge receipt is stale; refusing another terminal effect." }
+            let currentTaskHead = ""
+            try { currentTaskHead = gitText(root, ["rev-parse", "--verify", branch + "^{commit}"]).toLowerCase() } catch {}
+            if (currentTaskHead !== commitSha) return { content: "Error: task branch changed after audit; re-verify and re-audit before conflict resolution." }
+            const conflictFile = join(run, "synthesis", "conflict-" + taskId + ".json")
+            try { refuseSymlink(conflictFile) } catch { return { content: "Error: conflict artifact path is unsafe." } }
+            const conflict = readJson<any>(conflictFile, undefined)
+            if (!conflict || conflict.taskId !== taskId || conflict.incomingBranch !== branch || conflict.commitSha !== commitSha || conflict.auditSha256 !== state.taskAuditReceipts?.[taskId]?.sha256) return { content: "Error: no matching conflict artifact for the current audited task attempt." }
+            if (!existsSync(sentinelDir) || execGit(["branch", "--show-current"], sentinelDir).stdout !== baseBranch) return { content: "Error: Sentinel worktree is missing or on the wrong branch." }
+            const currentSentinelHead = execGit(["rev-parse", "HEAD"], sentinelDir).stdout.toLowerCase()
+            if (currentSentinelHead !== String(conflict.sentinelHeadBefore).toLowerCase()) return { content: "Error: Sentinel base changed since conflict capture; regenerate conflict evidence before resolving." }
+            const statusRes = execGit(["status", "--porcelain", "--untracked-files=all"], sentinelDir)
+            if (!statusRes.stdout) return { content: "Error: no conflict-resolution changes are present in Sentinel worktree." }
+            execGit(["add", "-A"], sentinelDir)
+            const commitMsg = clean(input.commitMessage || ("Resolve merge conflict for task " + taskId), 200)
+            const commitRes = execGit(["commit", "-m", commitMsg], sentinelDir)
+            if (commitRes.code !== 0) return { content: "Error committing conflict resolution: " + (commitRes.stderr || commitRes.stdout) }
+            const resolutionCommitSha = execGit(["rev-parse", "HEAD"], sentinelDir).stdout.toLowerCase()
+            const receipt = { status: "MERGED", taskId, branch, commitSha, sentinelBranch: baseBranch, sentinelHeadBefore: conflict.sentinelHeadBefore, sentinelHeadAfter: resolutionCommitSha, resolutionCommitSha, auditSha256: state.taskAuditReceipts[taskId].sha256, conflictArtifact: conflictFile, resolved: true, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString() }
+            state.taskMergeReceipts = nullMap(state.taskMergeReceipts)
+            state.taskMergeReceipts[taskId] = receipt
+            state.phase = "TASK_MERGE"
+            state.updatedAt = new Date().toISOString()
+            writeJson(stateFile, state)
+            await appendEvent(run, { event: "task_merged", sessionId: runId, taskId, branch, commitSha, resolutionCommitSha, sentinelHead: resolutionCommitSha, resolved: true, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+            return { content: "Accepted Sentinel conflict resolution for audited task " + taskId + ".", resolved: true, merged: true, receipt }
+          })
+        }
+
+        if (action === "final_merge") {
+          return await withFileLock(stateFile, async () => {
+            const loaded = loadRun()
+            const state = loaded.state
+            const plan = loaded.plan
+            if (!state || !Array.isArray(plan?.tasks) || state.mergeGateVersion !== 1) return { content: "Error: final merge requires a new run with merge-gate metadata." }
+            if (!state.originalClean || !state.originalBranch || !state.originalHead) return { content: "FINAL_MERGE_BLOCKED: run was not planned from a clean Git branch." }
+            if (!existsSync(sentinelDir) || execGit(["branch", "--show-current"], sentinelDir).stdout !== baseBranch) return { content: "Error: Sentinel worktree is missing or on the wrong branch." }
+            const sentinelDirty = execGit(["status", "--porcelain", "--untracked-files=all"], sentinelDir).stdout
+            if (sentinelDirty) return { content: "Error: Sentinel worktree must be clean before final merge." }
+            const sentinelHead = execGit(["rev-parse", "HEAD"], sentinelDir).stdout.toLowerCase()
+            for (const def of plan.tasks) {
+              const taskState = state.tasks?.[def.id] || {}
+              const branch = getTaskBranch(def, def.id)
+              const commitSha = String(taskState.executionReceipt?.commitSha || "").toLowerCase()
+              if (taskState.status !== "verified_pass" || !taskMergeReceiptValid(run, state, def.id, branch, commitSha)) return { content: "Error: final merge requires an accepted task merge receipt for " + def.id + "." }
+            }
+            if (!auditReceiptValid(run, state, "run", undefined, baseBranch, sentinelHead)) return { content: "Error: final merge requires a PASS run-scoped security audit bound to the current Sentinel HEAD." }
+            const rootBranch = execGit(["branch", "--show-current"]).stdout
+            const rootHead = execGit(["rev-parse", "HEAD"]).stdout.toLowerCase()
+            const rootDirty = externalGitStatus(root, runId)
+            const finalReceipt = state.finalMergeReceipt
+            if (finalReceipt) {
+              if (finalReceipt.status === "MERGED" && finalReceipt.originalBranch === state.originalBranch && finalReceipt.originalHead === state.originalHead && finalReceipt.sentinelBranch === baseBranch && finalReceipt.sentinelHead === sentinelHead && rootBranch === state.originalBranch && rootHead === String(finalReceipt.mergedHead || "").toLowerCase() && !rootDirty && gitIsAncestor(root, sentinelHead, rootHead)) return { content: "Final merge replay accepted; original branch already contains the audited Sentinel result.", merged: true, idempotent: true, receipt: finalReceipt }
+              return { content: "Error: existing final merge receipt is stale or the original branch changed; refusing another terminal effect." }
+            }
+            if (rootHead !== String(state.originalHead).toLowerCase()) {
+              const parents = execGit(["rev-list", "--parents", "-n", "1", rootHead]).stdout.split(/\s+/).slice(1)
+              const subject = execGit(["log", "-1", "--format=%s", rootHead]).stdout
+              if (rootBranch === state.originalBranch && !rootDirty && subject === ("Merge Teamwork run " + runId) && parents.includes(String(state.originalHead).toLowerCase()) && parents.includes(sentinelHead)) {
+                const recovered = { status: "MERGED", originalBranch: state.originalBranch, originalHead: state.originalHead, sentinelBranch: baseBranch, sentinelHead, mergedHead: rootHead, auditSha256: state.runAuditReceipt.sha256, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString(), recoveredAfterCrash: true }
+                state.finalMergeReceipt = recovered
+                state.phase = "DONE"
+                state.updatedAt = new Date().toISOString()
+                writeJson(stateFile, state)
+                await appendEvent(run, { event: "run_final_merged", sessionId: runId, sentinelHead, mergedHead: rootHead, recoveredAfterCrash: true, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+                return { content: "Recovered final merge receipt after replay; the exact Teamwork merge commit is already HEAD.", merged: true, idempotent: true, receipt: recovered }
+              }
+              return { content: "Error: original branch HEAD changed since planning; refusing final merge." }
+            }
+            if (rootBranch !== state.originalBranch || rootDirty) return { content: "Error: original branch must remain unchanged and clean before final merge." }
+            if (sentinelHead === String(state.originalHead).toLowerCase()) {
+              const noOpReceipt = { status: "MERGED", originalBranch: state.originalBranch, originalHead: state.originalHead, sentinelBranch: baseBranch, sentinelHead, mergedHead: rootHead, auditSha256: state.runAuditReceipt.sha256, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString(), noOp: true }
+              state.finalMergeReceipt = noOpReceipt
+              state.phase = "DONE"
+              state.updatedAt = new Date().toISOString()
+              writeJson(stateFile, state)
+              await appendEvent(run, { event: "run_final_merged", sessionId: runId, sentinelHead, mergedHead: rootHead, noOp: true, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+              return { content: "Final merge accepted as a no-op; Sentinel base matches the unchanged original HEAD.", merged: true, receipt: noOpReceipt }
+            }
+            const mergeRes = execGit(["merge", "--no-ff", baseBranch, "-m", "Merge Teamwork run " + runId], root)
+            if (mergeRes.code !== 0) {
+              const output = (mergeRes.stdout || "") + "\n" + (mergeRes.stderr || "")
+              const conflictingFiles = output.split("\n").filter((line) => line.includes("CONFLICT")).map((line) => clean(line.replace(/CONFLICT\s*\([^)]*\):\s*/, ""), 120))
+              execGit(["merge", "--abort"], root)
+              const synDir = join(run, "synthesis")
+              mkdirSync(synDir, { recursive: true })
+              const conflictFile = join(synDir, "final-merge-conflict.json")
+              writeJson(conflictFile, { sessionId: runId, originalBranch: state.originalBranch, originalHead: state.originalHead, sentinelBranch: baseBranch, sentinelHead, conflictingFiles, output: output.slice(0, 10000), timestamp: new Date().toISOString() })
+              return { content: "FINAL MERGE CONFLICT: " + (conflictingFiles.join("\n") || output) + "\nConflict evidence: " + conflictFile, conflict: true, conflictArtifact: conflictFile, conflictingFiles }
+            }
+            const mergedHead = execGit(["rev-parse", "HEAD"], root).stdout.toLowerCase()
+            if (!gitIsAncestor(root, sentinelHead, mergedHead)) return { content: "Error: final merge command succeeded but Sentinel HEAD is not an ancestor of the result; no receipt written." }
+            const receipt = { status: "MERGED", originalBranch: state.originalBranch, originalHead: state.originalHead, sentinelBranch: baseBranch, sentinelHead, mergedHead, auditSha256: state.runAuditReceipt.sha256, actorSessionId: context?.sessionID ?? null, mergedAt: new Date().toISOString() }
+            state.finalMergeReceipt = receipt
+            state.phase = "DONE"
+            state.updatedAt = new Date().toISOString()
+            writeJson(stateFile, state)
+            await appendEvent(run, { event: "run_final_merged", sessionId: runId, sentinelHead, mergedHead, agent: callerAgent, childSessionId: context?.sessionID ?? null })
+            return { content: "Successfully merged the audited Sentinel base into the unchanged original branch.", merged: true, receipt }
+          })
         }
 
         if (action === "cleanup") {
-          if (existsSync(runWorktreesDir)) {
-            execGit(["worktree", "prune"])
-            try {
-              const entries = readdirSync(runWorktreesDir)
-              for (const entry of entries) {
-                const p = join(runWorktreesDir, entry)
-                execGit(["worktree", "remove", "--force", p])
+          return await withFileLock(stateFile, async () => {
+            const state = readJson<any>(stateFile, undefined)
+            if (!state?.finalMergeReceipt || state.finalMergeReceipt.status !== "MERGED") return { content: "Error: cleanup is blocked until final_merge has an accepted receipt." }
+            const currentBranch = execGit(["branch", "--show-current"]).stdout
+            const currentHead = execGit(["rev-parse", "HEAD"]).stdout.toLowerCase()
+            if (currentBranch !== state.originalBranch || currentHead !== String(state.finalMergeReceipt.mergedHead || "").toLowerCase() || gitText(root, ["rev-parse", "--verify", baseBranch + "^{commit}"]).toLowerCase() !== String(state.finalMergeReceipt.sentinelHead || "").toLowerCase() || externalGitStatus(root, runId)) return { content: "Error: cleanup requires the original branch and Sentinel base to remain at the accepted clean final merge." }
+            if (existsSync(runWorktreesDir)) {
+              const escape = containmentError(worktreesBase, runWorktreesDir)
+              if (escape) return { content: escape }
+              for (const entry of readdirSync(runWorktreesDir)) {
+                const target = join(runWorktreesDir, entry)
+                const targetEscape = containmentError(runWorktreesDir, target)
+                if (targetEscape) return { content: targetEscape }
+                if (execGit(["rev-parse", "--is-inside-work-tree"], target).code === 0) execGit(["worktree", "remove", "--force", target])
+                else { try { rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {} }
               }
-            } catch {}
-            execGit(["worktree", "prune"])
-          }
-          return {
-            content: `Cleaned up worktrees for run ${runId} at ${runWorktreesDir}.`,
-            cleaned: true,
-          }
+              execGit(["worktree", "prune"])
+            }
+            return { content: "Cleaned up worktrees for accepted run " + runId + "; run receipts and audit evidence were preserved.", cleaned: true }
+          })
         }
 
-        return { content: `Error: unknown action "${action}". Allowed: setup | diff | merge | resolve | cleanup` }
+        return { content: "Error: unknown action " + action + ". Allowed: setup | diff | merge | resolve | final_merge | cleanup" }
       },
     })
   })
