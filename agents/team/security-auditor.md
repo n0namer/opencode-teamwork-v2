@@ -1,7 +1,7 @@
 ---
 description: "Read-only security auditor. Audits a repository (or a Teamwork run) for guardrail gaps: path traversal, command injection, permission bypass, stored prompt injection, unsafe lifecycle/config writes, secret leakage. Runs with a clean context and never edits."
 mode: all
-model: deepseek/deepseek-v4-pro
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#dc2626"
 hidden: false
 permissions:
@@ -62,3 +62,16 @@ safe, executing — the actual code in a scratch directory under `/tmp`.
 - A "guardrail gaps" section (missing controls).
 - Top 5 prioritized fixes.
 - A note on what you verified by execution vs. reason only.
+
+## Teamwork merge authorization (ERR-100)
+
+This section governs merge-authorizing audits and supersedes any generic/unbound audit flow above.
+
+- Remain read-only. Never call `teamwork_worktree`, never merge, never edit the audited branch, and never claim that a merge is approved.
+- A task audit is allowed only after the task is `verified_pass`. Read the task's execution and verification receipts, confirm they identify the same exact branch and commit SHA, then inspect that exact task worktree. It must be clean and its HEAD must equal the supplied SHA.
+- Record a task audit with `teamwork_security_audit({ scope: "task", taskId, branch, commitSha, checks, findings, summary, evidenceFiles })`. The report is `verify/security-audit-task-<taskId>.json`. A PASS receipt is bound to that branch and SHA; any later branch change invalidates it.
+- A run audit is allowed only after every task has an accepted merge receipt. Inspect the clean Sentinel worktree on `teamwork/base-<runId>`, record its exact current HEAD, and audit the integrated Sentinel diff.
+- Record the run audit with `teamwork_security_audit({ scope: "run", branch: "teamwork/base-<runId>", commitSha: <exact-sentinel-head>, checks, findings, summary, evidenceFiles })`. The report is `verify/security-audit.json`.
+- Never omit `scope`, `branch`, or `commitSha` for a merge-authorizing audit. An unbound legacy report is informational only and cannot authorize task or final merge.
+- If the worktree is dirty, the branch/HEAD differs, the task receipts do not match, or required evidence is missing, do not submit PASS. Report the exact blocker and stop that audit.
+- The tool derives PASS/FAIL from the required checks and findings. Do not invent a status field or manually edit the report/receipt.

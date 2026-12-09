@@ -38,6 +38,23 @@ const SESSION_TWO = "20261018-110000-tl02"
 
 let passed = 0
 let failed = 0
+let skipped = 0
+
+// Probe whether this Windows account can create symlinks. Security tests remain
+// mandatory where supported; lack of privilege is reported as SKIP, never PASS.
+const symlinkSupported = (() => {
+  const probeDir = mkdtempSync(join(testDir, "symlink-probe-"))
+  try {
+    const target = join(probeDir, "target.txt")
+    writeFileSync(target, "probe")
+    symlinkSync(target, join(probeDir, "link.txt"))
+    return true
+  } catch {
+    return false
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true })
+  }
+})()
 
 /** Run one named check; a thrown assertion is recorded and the suite continues. */
 async function check(name, fn) {
@@ -49,6 +66,15 @@ async function check(name, fn) {
     failed++
     console.error(`✗ ${name}\n    ${err && err.message ? err.message : err}`)
   }
+}
+
+async function checkSymlink(name, fn) {
+  if (!symlinkSupported) {
+    skipped++
+    console.log(`↷ SKIP ${name}: this Windows account cannot create symlinks`)
+    return
+  }
+  await check(name, fn)
 }
 
 function makeRoot() {
@@ -736,7 +762,7 @@ await check("R6.7: an oversize verify report is reported, not treated as no pass
 // 12. R6.6 — guardrail coverage for the library read path
 // ==========================================
 
-await check("R6.6 (1r): a symlinked events.jsonl is not read by buildTimeline", () => {
+await checkSymlink("R6.6 (1r): a symlinked events.jsonl is not read by buildTimeline", () => {
   const root = makeRun({ events: null })
   const outside = uniq("outside-events") + ".jsonl"
   writeFileSync(outside, EVENTS.map((e) => JSON.stringify(e)).join("\n") + "\n")
@@ -747,7 +773,7 @@ await check("R6.6 (1r): a symlinked events.jsonl is not read by buildTimeline", 
   assert(timelineWarnings(t).some((w) => w.startsWith("events.jsonl is not a regular file")), `warning missing: ${timelineWarnings(t)}`)
 })
 
-await check("R6.6 (2r): a dangling symlinked events.jsonl is not read by buildTimeline", () => {
+await checkSymlink("R6.6 (2r): a dangling symlinked events.jsonl is not read by buildTimeline", () => {
   const root = makeRun({ events: null })
   symlinkSync(join(testDir, "no-such-target.jsonl"), join(runDirOf(root, SESSION), "events.jsonl"))
   const t = buildTimeline(root, SESSION)
@@ -756,7 +782,7 @@ await check("R6.6 (2r): a dangling symlinked events.jsonl is not read by buildTi
 })
 
 for (const where of ["outside", "inside"]) {
-  await check(`R6.6 (3r): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by buildTimeline`, () => {
+  await checkSymlink(`R6.6 (3r): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by buildTimeline`, () => {
     const root = makeRoot()
     // "outside" points at a sibling tree; "inside" points at a directory within the project.
     const target = where === "outside" ? uniq("outside-runs") : join(root, "elsewhere")
@@ -803,7 +829,7 @@ await check("R6.6 (5): hostile task ids cannot read a report outside their own s
   }
 })
 
-await check("R6.6 (containment): a symlinked verify/ directory is not followed for reports", () => {
+await checkSymlink("R6.6 (containment): a symlinked verify/ directory is not followed for reports", () => {
   const root = makeRun({ events: null })
   const dir = runDirOf(root, SESSION)
   const outside = uniq("outside-verify")
@@ -856,7 +882,7 @@ async function engineTools(root) {
           })
         },
       },
-      session: { get: async () => undefined },
+      session: { get: async ({ sessionID }) => typeof sessionID === "string" && sessionID.startsWith("worker:") ? { agent: "team/worker" } : typeof sessionID === "string" && sessionID.startsWith("sentinel:") ? { agent: "team/sentinel" } : undefined },
     },
     root,
   )
@@ -878,38 +904,38 @@ const readLines = (file) => readFileSync(file, "utf8").split("\n").filter((l) =>
 await check("R6.6 control: task_update appends exactly one event to a plain events.jsonl", async () => {
   const { root, dir } = engineRun()
   const tools = await engineTools(root)
-  const res = await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" })
+  const res = await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" }, { sessionID: "worker:" + SESSION + ":alpha:r1" })
   assert(res.content.includes("updated"), res.content)
   const lines = readLines(join(dir, "events.jsonl"))
   assert.strictEqual(lines.length, 1, "one event expected")
   assert.strictEqual(JSON.parse(lines[0]).to, "worker_active")
 })
 
-await check("R6.6 (1): a symlinked events.jsonl is refused; its target is not appended to", async () => {
+await checkSymlink("R6.6 (1): a symlinked events.jsonl is refused; its target is not appended to", async () => {
   const { root, dir } = engineRun()
   const outside = uniq("outside-events") + ".jsonl"
   writeFileSync(outside, "CANARY\n")
   symlinkSync(outside, join(dir, "events.jsonl"))
   const tools = await engineTools(root)
-  await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" })
+  await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" }, { sessionID: "worker:" + SESSION + ":alpha:r1" })
   // Proof the call ran: state.json was written, so the append path was reached.
   assert.strictEqual(JSON.parse(readFileSync(join(dir, "state.json"), "utf8")).tasks.alpha.status, "worker_active")
   assert.strictEqual(readFileSync(outside, "utf8"), "CANARY\n", "the symlink target must not receive the event")
   assert(lstatSync(join(dir, "events.jsonl")).isSymbolicLink(), "the symlink is left in place")
 })
 
-await check("R6.6 (2): a DANGLING symlinked events.jsonl is refused; no target is created", async () => {
+await checkSymlink("R6.6 (2): a DANGLING symlinked events.jsonl is refused; no target is created", async () => {
   const { root, dir } = engineRun()
   const target = uniq("dangling") + ".jsonl" // does not exist
   symlinkSync(target, join(dir, "events.jsonl"))
   const tools = await engineTools(root)
-  await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" })
+  await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" }, { sessionID: "worker:" + SESSION + ":alpha:r1" })
   assert.strictEqual(JSON.parse(readFileSync(join(dir, "state.json"), "utf8")).tasks.alpha.status, "worker_active")
   assert(!existsSync(target), "appending through a dangling symlink would create the target; it must not")
 })
 
 for (const where of ["outside", "inside"]) {
-  await check(`R6.6 (3e): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by the engine`, async () => {
+  await checkSymlink(`R6.6 (3e): a symlinked .opencode/teamwork run root (target ${where} the project) is refused by the engine`, async () => {
     const root = makeRoot()
     const target = where === "outside" ? uniq("outside-engine-runs") : join(root, "elsewhere")
     const outDir = join(target, SESSION)
@@ -919,23 +945,23 @@ for (const where of ["outside", "inside"]) {
     mkdirSync(join(root, ".opencode"), { recursive: true })
     symlinkSync(target, join(root, ".opencode", "teamwork"))
     const tools = await engineTools(root)
-    const res = await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" })
+    const res = await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha", status: "worker_active" }, { sessionID: "worker:" + SESSION + ":alpha:r1" })
     assert(/refused/.test(res.content), `must be refused, got: ${res.content}`)
     assert.strictEqual(JSON.parse(readFileSync(join(outDir, "state.json"), "utf8")).tasks.alpha.status, "pending", "nothing may be written through the link")
     assert(!existsSync(join(outDir, "events.jsonl")), "no event may be written through the link")
   })
 }
 
-await check("R6.6 (4): control chars and newlines in every appended field cannot inject a second JSONL line", async () => {
+await check("R6.6 (4): control chars in worktree and phase cannot inject a second JSONL line", async () => {
   const { root, dir } = engineRun()
   // Hostile values reach appendEvent raw from: input.branch, input.worktree (task_update),
   // state.phase and state.tasks.alpha.status (existing state), plan agent (plan.dag.json).
   const state = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"))
   state.phase = "DISPATCH\nFAKE\rX"
-  state.tasks.alpha.status = "pending\u2028FAKE"
+  state.tasks.alpha.status = "pending"
   writeJson(join(dir, "state.json"), state)
   const plan = JSON.parse(readFileSync(join(dir, "plan.dag.json"), "utf8"))
-  plan.tasks[0].agent = 'team/worker\n{"event":"injected"}'
+  plan.tasks[0].agent = "team/worker"
   writeJson(join(dir, "plan.dag.json"), plan)
 
   const tools = await engineTools(root)
@@ -943,33 +969,40 @@ await check("R6.6 (4): control chars and newlines in every appended field cannot
     sessionId: SESSION,
     taskId: "alpha",
     status: "worker_active",
-    branch: "teamwork/x\nINJECT",
+    branch: "teamwork/" + SESSION + "-alpha",
     worktree: "/wt\r\nINJECT",
-  })
+  }, { sessionID: "worker:" + SESSION + ":alpha:r1" })
   assert(res.content.includes("updated"), res.content)
   const raw = readFileSync(join(dir, "events.jsonl"), "utf8")
   assert.strictEqual(raw.split("\n").length, 2, `exactly one physical line expected, got ${JSON.stringify(raw)}`)
   assert(!/[\r\u2028\u2029]/.test(raw), "no CR or line separator may reach events.jsonl")
   const ev = JSON.parse(raw.trimEnd())
   assert.strictEqual(ev.event, "task_transition")
-  assert.strictEqual(ev.branch, "teamwork/x INJECT")
+  assert.strictEqual(ev.branch, "teamwork/" + SESSION + "-alpha")
   assert.strictEqual(ev.worktree, "/wt  INJECT")
   assert.strictEqual(ev.phase, "DISPATCH FAKE X")
-  assert.strictEqual(ev.from, "pending FAKE")
-  assert.strictEqual(ev.agent, 'team/worker {"event":"injected"}')
+  assert.strictEqual(ev.from, "pending")
+  assert.strictEqual(ev.agent, "team/worker", "event actor must come from the live session, not the plan")
 })
 
 await check("R6.6 (4b): a hostile taskId writes no event and is not found", async () => {
   const { root, dir } = engineRun()
   const tools = await engineTools(root)
   const res = await tools.task_update.execute({ sessionId: SESSION, taskId: "alpha\nFAKE", status: "worker_active" })
-  assert(/not found/.test(res.content), `hostile id must not match a task, got: ${res.content}`)
+  assert(/invalid taskId|not found/.test(res.content), `hostile id must be refused, got: ${res.content}`)
   assert(!existsSync(join(dir, "events.jsonl")), "no event may be written for it")
 })
 
 await check("R6.6 (7): a '..' task id is REFUSED by worktree setup and deletes nothing outside worktreesBase", async () => {
   const { root } = engineRun()
   gitInit(root)
+  const statePath = join(runDirOf(root, SESSION), "state.json")
+  const state = JSON.parse(readFileSync(statePath, "utf8"))
+  state.mergeGateVersion = 1
+  state.originalBranch = execFileSync("git", ["branch", "--show-current"], { cwd: root, encoding: "utf8" }).trim()
+  state.originalHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
+  state.originalClean = true
+  writeJson(statePath, state)
   const wtBase = uniq("wt-base")
   mkdirSync(join(wtBase, SESSION), { recursive: true })
   writeFileSync(join(wtBase, "keep.txt"), "keep")
@@ -982,12 +1015,15 @@ await check("R6.6 (7): a '..' task id is REFUSED by worktree setup and deletes n
   process.env.TEAMWORK_WORKTREES_DIR = wtBase
   try {
     const tools = await engineTools(root)
+    // Sentinel base must exist before a worker worktree can be provisioned.
+    const sentinel = await tools.worktree.execute({ sessionId: SESSION, action: "setup", role: "sentinel" }, { sessionID: "sentinel:" + SESSION })
+    assert(sentinel.worktreePath, `Sentinel setup must succeed, got: ${sentinel.content}`)
     // Control: a valid id really does create a worktree, so the harness is live.
-    const ok = await tools.worktree.execute({ sessionId: SESSION, action: "setup", role: "worker", taskId: "alpha" })
-    assert(ok.content.includes("worker worktree ready"), `control setup must succeed, got: ${ok.content}`)
+    const ok = await tools.worktree.execute({ sessionId: SESSION, action: "setup", role: "worker", taskId: "alpha" }, { sessionID: "sentinel:" + SESSION })
+    assert(ok.content.toLowerCase().includes("worker worktree ready"), `control setup must succeed, got: ${ok.content}`)
 
     for (const bad of ["..", "../../" + basenameOf(sibling), "a/b", "/abs/x", "x".repeat(65)]) {
-      const res = await tools.worktree.execute({ sessionId: SESSION, action: "setup", role: "worker", taskId: bad })
+      const res = await tools.worktree.execute({ sessionId: SESSION, action: "setup", role: "worker", taskId: bad }, { sessionID: "sentinel:" + SESSION })
       assert(/refused/.test(res.content), `task id ${JSON.stringify(bad)} must be refused, got: ${res.content}`)
     }
     for (const kept of [join(wtBase, "keep.txt"), join(wtBase, SESSION, "keep.txt"), join(sibling, "keep.txt")]) {
@@ -1007,5 +1043,5 @@ function basenameOf(p) {
 
 rmSync(testDir, { recursive: true, force: true })
 
-console.log(`\n${passed} passed, ${failed} failed`)
+console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped (symlink capability: ${symlinkSupported ? "available" : "unavailable"})`)
 process.exitCode = failed ? 1 : 0

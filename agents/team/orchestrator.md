@@ -1,7 +1,7 @@
 ---
 description: "Legacy v1 coordinator: the propose → falsify → synthesize → verify loop, without the DAG/worktree engine. Use /teamwork (team/sentinel) for new runs."
 mode: primary
-model: deepseek/deepseek-v4-pro
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#7c3aed"
 permissions:
   - action: edit

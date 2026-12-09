@@ -1,7 +1,7 @@
 ---
 description: "Attacks a single candidate. Your job is to find flaws. If you cannot find a flaw, you must explicitly say so — silence is not acceptable."
 mode: all
-model: deepseek/deepseek-v4-pro
+model: plusvibe/z-ai/glm-5.3-flash
 color: "#ef4444"
 hidden: false
 permissions:
@@ -14,6 +14,9 @@ permissions:
   - action: webfetch
     resource: "*"
     effect: allow
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 # Falsifier

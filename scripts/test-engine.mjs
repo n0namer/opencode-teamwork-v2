@@ -1,4 +1,4 @@
-import { registerTeamworkTools } from "../plugins/opencode-teamwork/tools.ts"
+import { registerTeamworkTools, registerTeamworkHooks } from "../plugins/opencode-teamwork/tools.ts"
 import { listTeamworkRuns, inspectTeamworkRun, pruneTeamworkWorktrees } from "../lib/runs.mjs"
 import { currentModels, readRawModelMap, writeModelMap, installAgents, DEFAULT_MODELS } from "../lib/team.mjs"
 import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs"
@@ -6,8 +6,72 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { execFileSync } from "node:child_process"
 import assert from "node:assert"
+import { createHash } from "node:crypto"
 
 const testDir = mkdtempSync(join(tmpdir(), "teamwork-engine-test-"))
+execFileSync("git", ["init"], { cwd: testDir, stdio: "ignore" })
+execFileSync("git", ["config", "user.name", "Teamwork QA"], { cwd: testDir })
+execFileSync("git", ["config", "user.email", "teamwork-qa@example.invalid"], { cwd: testDir })
+writeFileSync(join(testDir, "README.md"), "isolated Teamwork test root\n")
+execFileSync("git", ["add", "README.md"], { cwd: testDir })
+execFileSync("git", ["commit", "-m", "test fixture baseline"], { cwd: testDir, stdio: "ignore" })
+
+function testAgentForSession(sessionID) {
+  if (typeof sessionID !== "string") return undefined
+  if (sessionID.startsWith("worker:")) return { agent: "team/worker", model: "plusvibe/z-ai/glm-5.3-flash", parentID: "sentinel:" + sessionID.split(":")[1] }
+  if (sessionID.startsWith("ses_attr_worker") || sessionID === "ses_sec1_worker") return { agent: "team/worker", model: "plusvibe/z-ai/glm-5.3-flash" }
+  if (sessionID.startsWith("verifier:")) return { agent: "team/verifier", model: "plusvibe/gpt-6.2-sol#medium", parentID: "sentinel:" + sessionID.split(":")[1] }
+  if (sessionID.startsWith("security-auditor:")) return { agent: "team/security-auditor", model: "plusvibe/gpt-6.2-sol#medium", parentID: "sentinel:" + sessionID.split(":")[1] }
+  if (sessionID.startsWith("proof-worker:")) return { agent: "team/proof-worker" }
+  if (sessionID.startsWith("sentinel:")) return { agent: "team/sentinel" }
+  if (sessionID === ROOT_SES) return { agent: "team/sentinel" }
+  return undefined
+}
+
+function installTestTaskUpdate(tools, root) {
+  const raw = tools.task_update.execute.bind(tools.task_update)
+  tools.task_update.execute = async (input, context = {}) => {
+    const next = { ...input }
+    const runId = next.sessionId
+    const taskId = next.taskId
+    const stateFile = join(root, ".opencode", "teamwork", runId || "", "state.json")
+    const planFile = join(root, ".opencode", "teamwork", runId || "", "plan.dag.json")
+    let state = { tasks: {} }
+    let plan = { tasks: [] }
+    try { state = JSON.parse(readFileSync(stateFile, "utf8")) } catch {}
+    try { plan = JSON.parse(readFileSync(planFile, "utf8")) } catch {}
+    const current = state.tasks?.[taskId] || { status: "pending", round: 0 }
+    const def = (plan.tasks || []).find((t) => t.id === taskId)
+    const isVerifier = ["verifier_active", "verified_pass", "verified_fail", "pass", "fail"].includes(String(next.status))
+    const agent = next.agent || (isVerifier ? "team/verifier" : (def?.agent || "team/worker"))
+    const prefix = agent === "team/verifier" ? "verifier" : agent === "team/proof-worker" ? "proof-worker" : agent === "team/worker" ? "worker" : "unknown"
+    const round = Number.isFinite(next.round) ? Number(next.round) : (next.status === "worker_active" ? (current.status === "verified_fail" ? (Number(current.round) || 0) + 1 : current.status === "pending" ? 1 : Number(current.round) || 1) : Number(current.round) || 1)
+    const sessionID = context?.sessionID || [prefix, runId, taskId, "r" + round].join(":")
+    if (next.status === "worker_done" && !next.executionReceipt) {
+      const branch = def?.branch || ("teamwork/" + runId + "-" + taskId)
+      try { execFileSync("git", ["rev-parse", "--verify", branch + "^{commit}"], { cwd: root, stdio: "ignore" }) }
+      catch { execFileSync("git", ["branch", branch, "HEAD"], { cwd: root, stdio: "ignore" }) }
+      const commitSha = execFileSync("git", ["rev-parse", "--verify", branch + "^{commit}"], { cwd: root, encoding: "utf8" }).trim()
+      next.executionReceipt = { branch, commitSha, summary: next.summary || "fixture worker summary", checks: [{ name: "fixture", command: "true", exitCode: 0 }], artifacts: ["summary.md"] }
+    }
+    if (["verified_pass", "verified_fail", "pass", "fail"].includes(String(next.status))) {
+      const existing = next.verification || {}
+      const status = String(existing.status || (next.status === "verified_pass" || next.status === "pass" ? "PASS" : "FAIL")).toUpperCase()
+      const passedChecks = Number.isInteger(existing.passedChecks) ? existing.passedChecks : status === "PASS" ? 5 : 4
+      const totalChecks = Number.isInteger(existing.totalChecks) ? existing.totalChecks : 5
+      const fatalFindings = Array.isArray(existing.fatalFindings) ? existing.fatalFindings : []
+      const receiptCommit = existing.commitSha || current.executionReceipt?.commitSha || "a".repeat(40)
+      const reportPath = "verify/report-" + taskId + "-round-" + round + ".json"
+      const checks = Array.from({ length: totalChecks }, (_, i) => ({ name: "check-" + (i + 1), passed: i < passedChecks }))
+      const report = { taskId, round, commitSha: receiptCommit, status, passedChecks, totalChecks, fatalFindings, checks }
+      const verifyDir = join(root, ".opencode", "teamwork", runId, "verify")
+      mkdirSync(verifyDir, { recursive: true })
+      writeFileSync(join(verifyDir, "report-" + taskId + "-round-" + round + ".json"), JSON.stringify(report, null, 2))
+      next.verification = { ...existing, status, passedChecks, totalChecks, fatalFindings, reportPath, commitSha: receiptCommit, round }
+    }
+    return raw(next, { ...context, sessionID })
+  }
+}
 
 try {
   let registeredTools = {}
@@ -23,10 +87,25 @@ try {
         await cb(editor)
       },
     },
-    session: { get: async () => undefined },
+    session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
   }
 
   await registerTeamworkTools(mockCtx, testDir)
+  installTestTaskUpdate(registeredTools, testDir)
+  // The actual permission hook must enforce the same deny contract as agent frontmatter.
+  const permissionHooks = []
+  await registerTeamworkHooks({ permission: { hook: async (name, callback) => permissionHooks.push({ name, callback }) }, session: { hook: async () => {} } }, testDir)
+  const permissionEvaluate = permissionHooks.find((h) => h.name === "evaluate")?.callback
+  assert(permissionEvaluate, "Teamwork permission evaluate hook must be registered")
+  for (const [agent, actions] of [["team/verifier", ["edit", "webfetch", "subagent"]], ["team/falsifier", ["edit", "shell", "subagent"]], ["team/scout", ["edit", "subagent"]], ["team/security-auditor", ["edit", "webfetch", "subagent"]]]) {
+    for (const action of actions) { const event = { agent, action, effect: "allow" }; permissionEvaluate(event); assert.strictEqual(event.effect, "deny", agent + " must deny " + action) }
+  }
+  for (const [agent, action] of [["team/verifier", "shell"], ["team/security-auditor", "shell"], ["team/scout", "shell"]]) {
+    const event = { agent, action, effect: "allow" }; permissionEvaluate(event); assert.strictEqual(event.effect, "allow", agent + " must retain the documented shell capability")
+  }
+  let missingPermissionApiRejected = false
+  try { await registerTeamworkHooks({ session: { hook: async () => {} } }, testDir) } catch { missingPermissionApiRejected = true }
+  assert(missingPermissionApiRejected, "missing permission API must fail closed")
 
   assert(registeredTools.next, "next tool must be registered")
   assert(registeredTools.task_update, "task_update tool must be registered")
@@ -63,12 +142,43 @@ try {
   assert(nextRes.readyForWorker[0].avoidPitfalls.some((p) => p.includes("Do not assume non-empty array")), "Pitfall should be injected into readyForWorker")
   assert.strictEqual(nextRes.readyForVerifier.length, 0)
 
+  // A dependent task cannot start or become terminal before its dependency passes.
+  const depBypass = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "worker_active", agent: "team/worker" })
+  assert(depBypass.content.includes("dependency T1 has not passed"), "worker_active must enforce DAG dependencies")
+  const directPass = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "verified_pass", agent: "team/verifier" })
+  assert(directPass.content.startsWith("Error:"), "pending -> verified_pass must be rejected")
+  assert.strictEqual(JSON.parse(readFileSync(join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json"), "utf8")).tasks.T2.status, "pending", "rejected terminal update must not mutate state")
+
+  // Invalid DAGs are refused before a run directory is written.
+  for (const [sid, tasks, expected] of [
+    ["20261018-000000-unknown-dep", [{ id: "A", dependsOn: ["MISSING"] }], "unknown task"],
+    ["20261018-000000-self-dep", [{ id: "A", dependsOn: ["A"] }], "cannot depend on itself"],
+    ["20261018-000000-cycle", [{ id: "A", dependsOn: ["B"] }, { id: "B", dependsOn: ["A"] }], "cycle detected"],
+    ["20261018-000000-duplicate", [{ id: "A" }, { id: "A" }], "duplicate task id"],
+  ]) {
+    const invalid = await registeredTools.plan.execute({ sessionId: sid, topology: "distributed-coding", tasks })
+    assert(invalid.content.includes(expected), "invalid DAG " + sid + " must be refused: " + invalid.content)
+  }
+
   // Step 2: Worker starts T1 -> worker_active
-  await registeredTools.task_update.execute({
-    sessionId: "20261018-000000-test",
-    taskId: "T1",
-    status: "worker_active",
-  })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "worker_active" })
+  const lifecycleStateFile = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json")
+  const stateAfterWorkerStart = JSON.parse(readFileSync(lifecycleStateFile, "utf8"))
+  const firstWorkerSession = stateAfterWorkerStart.tasks.T1.workerSessionId
+  assert(stateAfterWorkerStart.sessionAttribution[firstWorkerSession], "worker session must be recorded in append-only session attribution")
+  assert.strictEqual(stateAfterWorkerStart.sessionAttribution[firstWorkerSession].taskId, "T1")
+  assert.strictEqual(stateAfterWorkerStart.sessionAttribution[firstWorkerSession].round, 1)
+  assert.strictEqual(stateAfterWorkerStart.sessionAttribution[firstWorkerSession].role, "worker")
+  assert.strictEqual(stateAfterWorkerStart.sessionAttribution[firstWorkerSession].model, "plusvibe/z-ai/glm-5.3-flash")
+  assert(stateAfterWorkerStart.sessionAttribution[firstWorkerSession].startedAt, "worker start timestamp must be recorded")
+  const eventsFile = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "events.jsonl")
+  const eventsAfterWorkerStart = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).length
+  const replayWorkerStart = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "worker_active" })
+  assert.strictEqual(replayWorkerStart.idempotent, true, "same worker session/round replay must be idempotent")
+  assert.strictEqual(readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).length, eventsAfterWorkerStart, "idempotent replay must not append a duplicate event")
+  const missingExecutionReceipt = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "worker_done", executionReceipt: {} })
+  assert(missingExecutionReceipt.content.startsWith("Error:"), "worker_done without a valid execution receipt must be rejected")
+  assert.strictEqual(JSON.parse(readFileSync(join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json"), "utf8")).tasks.T1.status, "worker_active", "invalid execution receipt must not advance state")
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
   assert.strictEqual(nextRes.readyForWorker.length, 0)
   assert.strictEqual(nextRes.inProgress.length, 1)
@@ -82,22 +192,34 @@ try {
     branch: "teamwork/20261018-000000-test-T1",
     summary: "Implemented T1",
   })
+  const stateAfterWorkerDone = JSON.parse(readFileSync(lifecycleStateFile, "utf8"))
+  const workerAttribution = stateAfterWorkerDone.sessionAttribution[firstWorkerSession]
+  assert(workerAttribution.finishedAt, "worker finish timestamp must be recorded")
+  assert(Number.isFinite(workerAttribution.elapsedMs) && workerAttribution.elapsedMs >= 0, "worker elapsed time must be machine-readable and non-negative")
+  const workerDoneEvent = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).findLast((event) => event.taskId === "T1" && event.to === "worker_done")
+  assert.strictEqual(workerDoneEvent.childSessionId, firstWorkerSession)
+  assert.strictEqual(workerDoneEvent.model, "plusvibe/z-ai/glm-5.3-flash")
+  assert(Number.isFinite(workerDoneEvent.elapsedMs) && workerDoneEvent.elapsedMs >= 0)
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
   assert.strictEqual(nextRes.readyForVerifier.length, 1)
   assert.strictEqual(nextRes.readyForVerifier[0].id, "T1")
 
   // Step 4: Verifier fails T1 (round 1) -> readyForWorker again for round 2
-  await registeredTools.task_update.execute({
-    sessionId: "20261018-000000-test",
-    taskId: "T1",
-    status: "verifier_active",
-  })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "verifier_active", round: 1 })
+  const stateAfterVerifierStart = JSON.parse(readFileSync(lifecycleStateFile, "utf8"))
+  const firstVerifierSession = stateAfterVerifierStart.tasks.T1.verifierSessionId
+  assert.strictEqual(stateAfterVerifierStart.sessionAttribution[firstVerifierSession].role, "verifier")
+  assert.strictEqual(stateAfterVerifierStart.sessionAttribution[firstVerifierSession].model, "plusvibe/gpt-6.2-sol#medium")
   await registeredTools.task_update.execute({
     sessionId: "20261018-000000-test",
     taskId: "T1",
     status: "verified_fail",
     feedback: "Fix edge case in validation",
   })
+  const stateAfterVerifierDone = JSON.parse(readFileSync(lifecycleStateFile, "utf8"))
+  const verifierAttribution = stateAfterVerifierDone.sessionAttribution[firstVerifierSession]
+  assert(verifierAttribution.finishedAt, "verifier finish timestamp must be recorded")
+  assert(Number.isFinite(verifierAttribution.elapsedMs) && verifierAttribution.elapsedMs >= 0, "verifier elapsed time must be machine-readable and non-negative")
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
   assert.strictEqual(nextRes.readyForWorker.length, 1)
   assert.strictEqual(nextRes.readyForWorker[0].id, "T1")
@@ -116,6 +238,10 @@ try {
     taskId: "T1",
     status: "worker_done",
   })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "verifier_active", round: 2 })
+  const badVerificationReceipt = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "verified_pass", verification: { status: "PASS", passedChecks: 5, totalChecks: 5, fatalFindings: [], commitSha: "b".repeat(40), round: 2, reportPath: "wrong.json" } })
+  assert(badVerificationReceipt.content.startsWith("Error:"), "verification receipt for a different commit must be rejected")
+  assert.strictEqual(JSON.parse(readFileSync(join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json"), "utf8")).tasks.T1.status, "verifier_active", "invalid verification receipt must not advance state")
   await registeredTools.task_update.execute({
     sessionId: "20261018-000000-test",
     taskId: "T1",
@@ -127,41 +253,170 @@ try {
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
   assert.strictEqual(nextRes.readyForWorker.length, 1)
   assert.strictEqual(nextRes.readyForWorker[0].id, "T2", "T2 should now be ready for worker")
+  const resumeAfterT1 = await registeredTools.resume.execute({ sessionId: "20261018-000000-test" })
+  assert(!resumeAfterT1.content.includes("T1: verified_pass"), "resume must treat verified_pass as terminal")
+  const eventsBeforePassReplay = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).length
+  const replayPass = await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T1", status: "verified_pass" })
+  assert.strictEqual(replayPass.idempotent, true, "same verification receipt replay must be idempotent")
+  assert.strictEqual(readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).length, eventsBeforePassReplay, "verified replay must not append a duplicate event")
 
   // Step 7: T2 passes -> Pre-merge security gate triggers!
-  await registeredTools.task_update.execute({
-    sessionId: "20261018-000000-test",
-    taskId: "T2",
-    status: "verified_pass",
-  })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "worker_active" })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "worker_done" })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "verifier_active" })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-test", taskId: "T2", status: "verified_pass" })
+  const resumeAfterAll = await registeredTools.resume.execute({ sessionId: "20261018-000000-test" })
+  assert(resumeAfterAll.content.includes("all 2 tasks passed verification"), "resume must report verified tasks")
+  assert(resumeAfterAll.content.includes("Continue at phase TASK_AUDIT"), "resume must not call the run complete before task audits and merges")
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
-  assert.strictEqual(nextRes.status, "READY_FOR_SECURITY_AUDIT", "Should require security audit before all-passed")
+  assert.strictEqual(nextRes.status, "READY_FOR_TASK_AUDIT", "Task-scoped audit must precede any merge-authorizing run audit")
 
-  // Step 8: Security Audit fails (Critical finding) -> BLOCKED_BY_SECURITY
+  const securityCheckIds = ["filesystem-write-boundary", "shell-command-boundary", "network-boundary", "worktree-path-boundary", "permission-hook"]
+  const securityEvidenceDir = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "verify", "security-evidence")
+  mkdirSync(securityEvidenceDir, { recursive: true })
+  const makeSecurityCheck = (id, status) => {
+    const proof = { checkId: id, status, method: "automated-fixture", result: status, exitCode: status === "PASS" ? 0 : 1, observedAt: new Date().toISOString() }
+    const bytes = JSON.stringify(proof, null, 2) + "\n"
+    const file = join(securityEvidenceDir, id + ".json")
+    writeFileSync(file, bytes)
+    return { id, status, required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
+  }
+  const securityChecks = securityCheckIds.map((id) => makeSecurityCheck(id, "PASS"))
+
+  // Step 8: An unbound legacy audit cannot authorize or block a task merge
   const failAuditRes = await registeredTools.security_audit.execute({
     sessionId: "20261018-000000-test",
-    status: "FAIL",
+    status: "PASS", // deliberately forged; the reducer must ignore this field
     findings: [{ id: "SEC-1", severity: "Critical", description: "Hardcoded API key in config", location: "config.js:10" }],
+    checks: securityCheckIds.map((id) => makeSecurityCheck(id, id === "shell-command-boundary" ? "FAIL" : "PASS")),
     summary: "Critical secret detected",
-  })
+  }, { sessionID: "security-auditor:20261018-000000-test:round1" })
   assert.strictEqual(failAuditRes.status, "FAIL")
 
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
-  assert.strictEqual(nextRes.status, "BLOCKED_BY_SECURITY", "Should block final merge when audit fails")
+  assert.strictEqual(nextRes.status, "READY_FOR_TASK_AUDIT", "unbound legacy audit must not replace the required task-scoped audit")
 
-  // Step 9: Remediate and run clean Security Audit -> ALL_PASSED
+  // Evidence must be an actual in-run artifact with a matching SHA-256 and metadata.
+  const invalidEvidenceRes = await registeredTools.security_audit.execute({
+    sessionId: "20261018-000000-test",
+    findings: [],
+    checks: securityCheckIds.map((id, i) => { const c = makeSecurityCheck(id, "PASS"); return i === 0 ? { ...c, evidence: { ...c.evidence, sha256: "0".repeat(64) } } : c }),
+  }, { sessionID: "security-auditor:20261018-000000-test:round1" })
+  assert.strictEqual(invalidEvidenceRes.status, "FAIL", "security audit must reject caller-asserted PASS without matching evidence hash")
+  const invalidEvidenceReport = JSON.parse(readFileSync(invalidEvidenceRes.reportPath, "utf8"))
+  assert(invalidEvidenceReport.checkSummary.invalidEvidence.includes("filesystem-write-boundary"), "invalid evidence must be named in the receipt")
+  // A symlinked parent directory must be rejected even when the target file itself is regular.
+  {
+    const symlinkRun = "20261018-000000-parent-link"
+    await registeredTools.plan.execute({ sessionId: symlinkRun, topology: "small-focused", tasks: [{ id: "one" }] }, { sessionID: "sentinel:" + symlinkRun })
+    const runDir = join(testDir, ".opencode", "teamwork", symlinkRun)
+    const verifyPath = join(runDir, "verify")
+    const outsideDir = mkdtempSync(join(tmpdir(), "teamwork-outside-"))
+    let junctionCreated = false
+    try { execFileSync("cmd.exe", ["/c", "mklink", "/J", verifyPath, outsideDir], { stdio: ["pipe", "pipe", "pipe"] }); junctionCreated = true } catch {}
+    if (junctionCreated) {
+      await assert.rejects(
+        () => registeredTools.security_audit.execute({ sessionId: symlinkRun, checks: [], findings: [] }, { sessionID: "security-auditor:" + symlinkRun + ":round1" }),
+        /symlinked Teamwork parent/,
+        "security audit must refuse a symlinked verify parent before writing outside the run",
+      )
+      assert.strictEqual(existsSync(join(outsideDir, "security-audit.json")), false, "no audit artifact may be written through a junction")
+      console.log("✓ symlinked verify parent is refused for run artifact writes")
+    } else {
+      console.log("- junction negative test unavailable on this Windows policy; path guard remains covered by leaf/path tests")
+    }
+    rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+
+  // Step 9: A passing unbound legacy report still cannot authorize a merge
+  const passSecurityChecks = securityCheckIds.map((id) => makeSecurityCheck(id, "PASS"))
   const passAuditRes = await registeredTools.security_audit.execute({
     sessionId: "20261018-000000-test",
-    status: "PASS",
+    status: "FAIL", // deliberately forged; the reducer derives PASS from checks/findings
     findings: [{ id: "SEC-2", severity: "Low", description: "Missing cache header", location: "server.js:20" }],
+    checks: passSecurityChecks,
     summary: "All critical/high issues resolved",
-  })
+  }, { sessionID: "security-auditor:20261018-000000-test:round1" })
   assert.strictEqual(passAuditRes.status, "PASS")
+  const forgedCaller = await registeredTools.security_audit.execute({ sessionId: "20261018-000000-test", checks: passSecurityChecks, findings: [] }, { sessionID: "worker:20261018-000000-test:T1:r1" })
+  assert(forgedCaller.content.startsWith("Error:"), "worker must not be able to submit an independent security audit receipt")
 
   nextRes = await registeredTools.next.execute({ sessionId: "20261018-000000-test" })
-  assert.strictEqual(nextRes.status, "ALL_PASSED", "Should report ALL_PASSED when security audit passes")
+  assert.strictEqual(nextRes.status, "READY_FOR_TASK_AUDIT", "unbound legacy PASS must not bypass task-scoped audit and merge gates")
 
   console.log("✓ DAG engine, dynamic pitfall injection & security gate verified")
+
+  // Execution receipts must match the actual task branch tip in a Git repository.
+  {
+    const receiptRoot = mkdtempSync(join(testDir, "receipt-git-"))
+    const receiptTools = {}
+    const receiptCtx = { tool: { transform: async (cb) => cb({ namespace: () => {}, add: (tool) => (receiptTools[tool.name] = tool) }) }, session: { get: async ({ sessionID }) => testAgentForSession(sessionID) } }
+    execFileSync("git", ["init"], { cwd: receiptRoot, stdio: "ignore" })
+    execFileSync("git", ["config", "user.name", "Teamwork Test"], { cwd: receiptRoot })
+    execFileSync("git", ["config", "user.email", "teamwork-test@example.invalid"], { cwd: receiptRoot })
+    writeFileSync(join(receiptRoot, "README.md"), "initial\n")
+    execFileSync("git", ["add", "README.md"], { cwd: receiptRoot })
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: receiptRoot, stdio: "ignore" })
+    const RUN = "20261018-000000-receipt"
+    const TASK = "A"
+    const branch = "teamwork/" + RUN + "-" + TASK
+    execFileSync("git", ["checkout", "-b", branch], { cwd: receiptRoot, stdio: "ignore" })
+    writeFileSync(join(receiptRoot, "change.txt"), "committed task change\n")
+    execFileSync("git", ["add", "change.txt"], { cwd: receiptRoot })
+    execFileSync("git", ["commit", "-m", "task change"], { cwd: receiptRoot, stdio: "ignore" })
+    const commitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: receiptRoot, encoding: "utf8" }).trim()
+    await registerTeamworkTools(receiptCtx, receiptRoot)
+    await receiptTools.plan.execute({ sessionId: RUN, topology: "small-focused", tasks: [{ id: TASK }] })
+    const workerSession = "worker:" + RUN + ":" + TASK + ":r1"
+    await receiptTools.task_update.execute({ sessionId: RUN, taskId: TASK, status: "worker_active", round: 1 }, { sessionID: workerSession })
+    const baseReceipt = { branch, commitSha, summary: "committed task change", checks: [{ name: "git diff check", command: "git diff --check", exitCode: 0 }], artifacts: ["summary.md"] }
+    const wrong = await receiptTools.task_update.execute({ sessionId: RUN, taskId: TASK, status: "worker_done", round: 1, executionReceipt: { ...baseReceipt, commitSha: "b".repeat(40) } }, { sessionID: workerSession })
+    assert(wrong.content.startsWith("Error:"), "worker commit SHA must match the actual task branch tip")
+    assert.strictEqual(JSON.parse(readFileSync(join(receiptRoot, ".opencode", "teamwork", RUN, "state.json"), "utf8")).tasks[TASK].status, "worker_active")
+    const good = await receiptTools.task_update.execute({ sessionId: RUN, taskId: TASK, status: "worker_done", round: 1, executionReceipt: baseReceipt }, { sessionID: workerSession })
+    assert(good.content.startsWith("Task A updated: status=worker_done"), "matching execution receipt must be accepted")
+    console.log("✓ execution receipt is bound to the actual Git branch tip (temporary Git repo)")
+  }
+
+  // Bounded worker pool, live-session gate for 5 -> 8, and three immediate refills.
+  {
+    const RUN = "20261018-000000-capacity"
+    const taskIds = Array.from({ length: 11 }, (_, i) => "T" + String(i + 1).padStart(2, "0"))
+    const planned = await registeredTools.plan.execute({ sessionId: RUN, topology: "distributed-coding", maxConcurrentWorkers: 5, tasks: taskIds.map((id) => ({ id, agent: "team/worker" })) })
+    assert(planned.content.includes(RUN), "capacity test plan must be created")
+    for (const id of taskIds.slice(0, 4)) await registeredTools.task_update.execute({ sessionId: RUN, taskId: id, status: "worker_active", round: 1 })
+    const earlyRaise = await registeredTools.next.execute({ sessionId: RUN, maxConcurrentWorkers: 8 }, { sessionID: "sentinel:" + RUN })
+    assert(earlyRaise.content.startsWith("Error:"), "capacity must not rise before five live workers are read back")
+    await registeredTools.task_update.execute({ sessionId: RUN, taskId: taskIds[4], status: "worker_active", round: 1 })
+    const atFive = await registeredTools.next.execute({ sessionId: RUN })
+    assert.strictEqual(atFive.workerCapacity.limit, 5)
+    assert.strictEqual(atFive.workerCapacity.active, 5)
+    assert.strictEqual(atFive.workerCapacity.available, 0)
+    assert.strictEqual(atFive.workerCapacity.live, 5, "five active workers must be confirmed by live session readback")
+    assert.strictEqual(atFive.workerSessions.length, 5)
+    assert(atFive.workerSessions.every((x) => x.live && x.agent === "team/worker"), "all five sessions must be real worker-role readbacks")
+    const raised = await registeredTools.next.execute({ sessionId: RUN, maxConcurrentWorkers: 8 }, { sessionID: "sentinel:" + RUN })
+    assert.strictEqual(raised.workerCapacity.limit, 8, "capacity may rise to eight only after five live workers")
+    assert.strictEqual(raised.workerCapacity.available, 3)
+    for (const id of raised.readyForWorker.map((t) => t.id)) await registeredTools.task_update.execute({ sessionId: RUN, taskId: id, status: "worker_active", round: 1 })
+    const atEight = await registeredTools.next.execute({ sessionId: RUN })
+    assert.strictEqual(atEight.workerCapacity.active, 8)
+    assert.strictEqual(atEight.workerCapacity.live, 8)
+    assert.strictEqual(atEight.readyForWorker.length, 0)
+    let refills = 0
+    for (const finished of taskIds.slice(0, 3)) {
+      await registeredTools.task_update.execute({ sessionId: RUN, taskId: finished, status: "worker_done", round: 1 })
+      const refill = await registeredTools.next.execute({ sessionId: RUN })
+      assert.strictEqual(refill.workerCapacity.available, 1, "one completed worker must free exactly one slot")
+      assert.strictEqual(refill.readyForWorker.length, 1, "next must return exactly one task for immediate refill")
+      const nextId = refill.readyForWorker[0].id
+      assert(!taskIds.slice(0, 8).includes(nextId), "refill must be a distinct queued task")
+      await registeredTools.task_update.execute({ sessionId: RUN, taskId: nextId, status: "worker_active", round: 1 })
+      refills++
+    }
+    assert.strictEqual(refills, 3, "at least three immediate slot refills must be exercised")
+    console.log("✓ bounded pool 5 -> 8 and 3 refill transitions verified with mocked session registry; live OpenCode canary not exercised")
+  }
 
   // ==========================================
   // Part 2: Max Rounds & Deadlock Detection
@@ -178,11 +433,15 @@ try {
   })
 
   // Task A fails at round 1 (maxRounds is 1) -> transitions to blocked
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-deadlock", taskId: "A", status: "worker_active", round: 1 })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-deadlock", taskId: "A", status: "worker_done", round: 1 })
+  await registeredTools.task_update.execute({ sessionId: "20261018-000000-deadlock", taskId: "A", status: "verifier_active", round: 1 })
   const updateBlockRes = await registeredTools.task_update.execute({
     sessionId: "20261018-000000-deadlock",
     taskId: "A",
     status: "verified_fail",
     round: 1,
+    feedback: "max rounds exhausted",
   })
   assert.strictEqual(updateBlockRes.status, "blocked", "Task should be blocked when round >= maxRounds")
 
@@ -212,103 +471,139 @@ try {
           transform: async (cb) => {
             await cb({
               namespace: () => {},
-              add: (tool) => {
-                gitTools[tool.name] = tool
-              },
+              add: (tool) => { gitTools[tool.name] = tool },
             })
           },
         },
+        session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
       },
       gitRepoDir,
     )
+    installTestTaskUpdate(gitTools, gitRepoDir)
 
     const gitSessionId = `20261018-000000-${Math.random().toString(16).slice(2, 6)}`
-    await gitTools.plan.execute({
-      sessionId: gitSessionId,
-      topology: "distributed-coding",
-      tasks: [{ id: "feature-1" }],
-    })
+    const sentinelSession = "sentinel:" + gitSessionId
+    const workerSession = "worker:" + gitSessionId + ":feature-1:r1"
+    const verifierSession = "verifier:" + gitSessionId + ":feature-1:r1"
+    const auditorSession = "security-auditor:" + gitSessionId + ":round1"
+    await gitTools.plan.execute({ sessionId: gitSessionId, topology: "distributed-coding", tasks: [{ id: "feature-1" }, { id: "feature-2" }] })
 
-    // 1. Setup sentinel worktree
-    const sentinelSetup = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "setup",
-      role: "sentinel",
-    })
+    // Worktree base is configuration, but it must be absolute, outside the project, and non-symlinked.
+    const savedWorktreesDir = process.env.TEAMWORK_WORKTREES_DIR
+    process.env.TEAMWORK_WORKTREES_DIR = "relative-worktrees"
+    const relativeBaseRefused = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "setup", role: "sentinel" }, { sessionID: sentinelSession })
+    assert(relativeBaseRefused.content.includes("must be an absolute path"), "relative TEAMWORK_WORKTREES_DIR must fail closed")
+    process.env.TEAMWORK_WORKTREES_DIR = join(gitRepoDir, "inside-repo-worktrees")
+    const insideBaseRefused = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "setup", role: "sentinel" }, { sessionID: sentinelSession })
+    assert(insideBaseRefused.content.includes("outside the project root"), "worktree base inside the project must fail closed")
+    if (savedWorktreesDir === undefined) delete process.env.TEAMWORK_WORKTREES_DIR
+    else process.env.TEAMWORK_WORKTREES_DIR = savedWorktreesDir
+
+    const sentinelSetup = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "setup", role: "sentinel" }, { sessionID: sentinelSession })
     assert(sentinelSetup.worktreePath, "Sentinel worktree path should be returned")
     assert.strictEqual(sentinelSetup.branch, `teamwork/base-${gitSessionId}`)
 
-    // 2. Setup worker worktree
-    const workerSetup = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "setup",
-      role: "worker",
-      taskId: "feature-1",
-    })
+    const workerSetup = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "setup", role: "worker", taskId: "feature-1" }, { sessionID: sentinelSession })
     assert(workerSetup.worktreePath, "Worker worktree path should be returned")
     assert.strictEqual(workerSetup.branch, `teamwork/${gitSessionId}-feature-1`)
 
-    // 3. Make change in worker worktree and commit
     writeFileSync(join(workerSetup.worktreePath, "feature.txt"), "hello world\n")
     execFileSync("git", ["add", "feature.txt"], { cwd: workerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
     execFileSync("git", ["commit", "-m", "Add feature.txt"], { cwd: workerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    const branch = workerSetup.branch
+    const commitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: workerSetup.worktreePath, encoding: "utf8" }).trim()
 
-    // 4. Test diff
-    const diffRes = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "diff",
-      taskId: "feature-1",
-    })
+    const diffRes = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "diff", taskId: "feature-1" })
     assert(diffRes.hasChanges, "Diff should detect worker changes")
     assert(diffRes.content.includes("feature.txt"), "Diff content should mention feature.txt")
 
-    // 5. Test merge into sentinel base
-    const mergeRes = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "merge",
-      taskId: "feature-1",
+    const prematureMerge = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "merge", taskId: "feature-1" }, { sessionID: sentinelSession })
+    assert(prematureMerge.content.startsWith("Error:"), "merge must refuse a task that has not passed independent verification")
+
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-1", status: "worker_active", round: 1 }, { sessionID: workerSession })
+    const executionReceipt = { branch, commitSha, summary: "feature implementation", checks: [{ name: "git diff check", command: "git diff --check", exitCode: 0 }], artifacts: ["feature.txt"] }
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-1", status: "worker_done", round: 1, executionReceipt }, { sessionID: workerSession })
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-1", status: "verifier_active", round: 1 }, { sessionID: verifierSession })
+    const verification = { status: "PASS", passedChecks: 1, totalChecks: 1, fatalFindings: [], commitSha, round: 1, reportPath: "verify/report-feature-1-round-1.json" }
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-1", status: "verified_pass", round: 1, verification }, { sessionID: verifierSession })
+
+    const securityEvidenceDir = join(gitRepoDir, ".opencode", "teamwork", gitSessionId, "verify", "security-evidence")
+    mkdirSync(securityEvidenceDir, { recursive: true })
+    const auditChecks = ["filesystem-write-boundary", "shell-command-boundary", "network-boundary", "worktree-path-boundary", "permission-hook"].map((id) => {
+      const proof = { checkId: id, status: "PASS", method: "automated-fixture", result: "PASS", exitCode: 0, observedAt: new Date().toISOString() }
+      const bytes = JSON.stringify(proof, null, 2) + "\n"
+      writeFileSync(join(securityEvidenceDir, id + ".json"), bytes)
+      return { id, status: "PASS", required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
     })
-    assert(mergeRes.merged, "Merge should succeed without conflict")
+    const auditRes = await gitTools.security_audit.execute({ sessionId: gitSessionId, scope: "task", taskId: "feature-1", branch, commitSha, findings: [], checks: auditChecks }, { sessionID: auditorSession })
+    assert.strictEqual(auditRes.status, "PASS", "task-scoped audit must be bound to the exact verified branch SHA")
+
+    const mergeRes = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "merge", taskId: "feature-1" }, { sessionID: sentinelSession })
+    assert(mergeRes.merged, "audited and verified task merge should succeed")
     assert(!mergeRes.conflict)
+    const mergeReplay = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "merge", taskId: "feature-1" }, { sessionID: sentinelSession })
+    assert(mergeReplay.idempotent, "task merge replay must not create a second terminal effect")
 
-    // 6. Test conflict handling: worker modifies file differently than sentinel
-    writeFileSync(join(sentinelSetup.worktreePath, "conflict.txt"), "sentinel version\n")
-    execFileSync("git", ["add", "conflict.txt"], { cwd: sentinelSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
-    execFileSync("git", ["commit", "-m", "Sentinel commit"], { cwd: sentinelSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    const prematureCleanup = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "cleanup" }, { sessionID: sentinelSession })
+    assert(prematureCleanup.content.includes("blocked until final_merge"), "cleanup must refuse before run audit and final merge receipts are accepted")
 
-    writeFileSync(join(workerSetup.worktreePath, "conflict.txt"), "worker conflicting version\n")
-    execFileSync("git", ["add", "conflict.txt"], { cwd: workerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
-    execFileSync("git", ["commit", "-m", "Worker conflicting commit"], { cwd: workerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    // Simulate a process crash after Git commits the task merge but before Teamwork
+    // persists its receipt. A replay must recover the receipt without another merge.
+    const crashWorkerSetup = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "setup", role: "worker", taskId: "feature-2" }, { sessionID: sentinelSession })
+    assert(crashWorkerSetup.worktreePath, "Crash-recovery worker worktree should be returned")
+    writeFileSync(join(crashWorkerSetup.worktreePath, "feature-2.txt"), "crash recovery\n")
+    execFileSync("git", ["add", "feature-2.txt"], { cwd: crashWorkerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    execFileSync("git", ["commit", "-m", "Add feature-2"], { cwd: crashWorkerSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    const crashBranch = crashWorkerSetup.branch
+    const crashCommitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: crashWorkerSetup.worktreePath, encoding: "utf8" }).trim()
+    const crashWorkerSession = "worker:" + gitSessionId + ":feature-2:r1"
+    const crashVerifierSession = "verifier:" + gitSessionId + ":feature-2:r1"
+    const crashAuditorSession = "security-auditor:" + gitSessionId + ":feature-2"
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-2", status: "worker_active", round: 1 }, { sessionID: crashWorkerSession })
+    const crashExecutionReceipt = { branch: crashBranch, commitSha: crashCommitSha, summary: "feature-2 implementation", checks: [{ name: "git diff check", command: "git diff --check", exitCode: 0 }], artifacts: ["feature-2.txt"] }
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-2", status: "worker_done", round: 1, executionReceipt: crashExecutionReceipt }, { sessionID: crashWorkerSession })
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-2", status: "verifier_active", round: 1 }, { sessionID: crashVerifierSession })
+    const crashVerification = { status: "PASS", passedChecks: 1, totalChecks: 1, fatalFindings: [], commitSha: crashCommitSha, round: 1, reportPath: "verify/report-feature-2-round-1.json" }
+    await gitTools.task_update.execute({ sessionId: gitSessionId, taskId: "feature-2", status: "verified_pass", round: 1, verification: crashVerification }, { sessionID: crashVerifierSession })
+    const crashAudit = await gitTools.security_audit.execute({ sessionId: gitSessionId, scope: "task", taskId: "feature-2", branch: crashBranch, commitSha: crashCommitSha, findings: [], checks: auditChecks }, { sessionID: crashAuditorSession })
+    assert.strictEqual(crashAudit.status, "PASS", "second task must have an independently bound task audit")
 
-    const conflictMergeRes = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "merge",
-      taskId: "feature-1",
-    })
-    assert(conflictMergeRes.conflict, "Should detect merge conflict")
-    assert(conflictMergeRes.conflictArtifact, "Should generate conflict artifact path")
-    assert(existsSync(conflictMergeRes.conflictArtifact), "Conflict artifact file must exist on disk")
+    execFileSync("git", ["merge", "--no-ff", crashBranch, "-m", "Simulated crash after task merge"], { cwd: sentinelSetup.worktreePath, stdio: ["pipe", "pipe", "pipe"] })
+    const sentinelAfterCrash = execFileSync("git", ["rev-parse", "HEAD"], { cwd: sentinelSetup.worktreePath, encoding: "utf8" }).trim()
+    const recoveredTaskMerge = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "merge", taskId: "feature-2" }, { sessionID: sentinelSession })
+    assert(recoveredTaskMerge.merged && recoveredTaskMerge.idempotent, "task merge replay must recover after Git merge succeeded")
+    assert.strictEqual(recoveredTaskMerge.receipt.recoveredAfterCrash, true, "task recovery receipt must identify crash recovery")
+    const taskEventsFile = join(gitRepoDir, ".opencode", "teamwork", gitSessionId, "events.jsonl")
+    const taskMergeEventCount = readFileSync(taskEventsFile, "utf8").split("\n").filter(Boolean).map(JSON.parse).filter((event) => event.event === "task_merged" && event.taskId === "feature-2").length
+    assert.strictEqual(taskMergeEventCount, 1, "task crash recovery must append exactly one merge event")
+    const taskReplay = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "merge", taskId: "feature-2" }, { sessionID: sentinelSession })
+    assert(taskReplay.idempotent, "recovered task merge replay must be idempotent")
+    assert.strictEqual(execFileSync("git", ["rev-parse", "HEAD"], { cwd: sentinelSetup.worktreePath, encoding: "utf8" }).trim(), sentinelAfterCrash, "task replay must not create another merge commit")
+    assert.strictEqual(readFileSync(taskEventsFile, "utf8").split("\n").filter(Boolean).map(JSON.parse).filter((event) => event.event === "task_merged" && event.taskId === "feature-2").length, 1, "task replay must not append a duplicate terminal event")
 
-    // 7. Test conflict resolution action
-    writeFileSync(join(sentinelSetup.worktreePath, "conflict.txt"), "synthesized combined version\n")
-    const resolveRes = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "resolve",
-      taskId: "feature-1",
-      commitMessage: "Resolve conflict.txt via synthesizer",
-    })
-    assert(resolveRes.resolved, "Resolve action should succeed")
+    // Simulate the same crash window for final_merge: the original branch has
+    // the exact audited merge commit, but state.json has no final receipt yet.
+    const runAuditorSession = "security-auditor:" + gitSessionId + ":run"
+    const sentinelHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: sentinelSetup.worktreePath, encoding: "utf8" }).trim()
+    const runAudit = await gitTools.security_audit.execute({ sessionId: gitSessionId, scope: "run", branch: "teamwork/base-" + gitSessionId, commitSha: sentinelHead, findings: [], checks: auditChecks }, { sessionID: runAuditorSession })
+    assert.strictEqual(runAudit.status, "PASS", "run audit must bind to the fully merged Sentinel HEAD")
+    execFileSync("git", ["merge", "--no-ff", "teamwork/base-" + gitSessionId, "-m", "Merge Teamwork run " + gitSessionId], { cwd: gitRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+    const finalHeadAfterCrash = execFileSync("git", ["rev-parse", "HEAD"], { cwd: gitRepoDir, encoding: "utf8" }).trim()
+    const recoveredFinalMerge = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "final_merge" }, { sessionID: sentinelSession })
+    assert(recoveredFinalMerge.merged && recoveredFinalMerge.idempotent, "final merge replay must recover after Git merge succeeded")
+    assert.strictEqual(recoveredFinalMerge.receipt.recoveredAfterCrash, true, "final recovery receipt must identify crash recovery")
+    const finalMergeEventCount = readFileSync(taskEventsFile, "utf8").split("\n").filter(Boolean).map(JSON.parse).filter((event) => event.event === "run_final_merged").length
+    assert.strictEqual(finalMergeEventCount, 1, "final crash recovery must append exactly one terminal event")
+    const finalReplay = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "final_merge" }, { sessionID: sentinelSession })
+    assert(finalReplay.idempotent, "final merge replay must be idempotent")
+    assert.strictEqual(execFileSync("git", ["rev-parse", "HEAD"], { cwd: gitRepoDir, encoding: "utf8" }).trim(), finalHeadAfterCrash, "final replay must not create another merge commit")
+    assert.strictEqual(readFileSync(taskEventsFile, "utf8").split("\n").filter(Boolean).map(JSON.parse).filter((event) => event.event === "run_final_merged").length, 1, "final replay must not append a duplicate terminal event")
+    const acceptedCleanup = await gitTools.worktree.execute({ sessionId: gitSessionId, action: "cleanup" }, { sessionID: sentinelSession })
+    assert(acceptedCleanup.cleaned, "cleanup must succeed only after the recovered final merge receipt is accepted")
 
-    // 8. Cleanup worktrees
-    const cleanupRes = await gitTools.worktree.execute({
-      sessionId: gitSessionId,
-      action: "cleanup",
-    })
-    assert(cleanupRes.cleaned, "Cleanup should succeed")
-
-    console.log("✓ Git worktree operations, conflict artifact generation & resolve action verified")
+    console.log("✓ authenticated worktree setup, SHA-scoped audit gates, task/final crash recovery, idempotent replay, and cleanup verified")
   } finally {
-    rmSync(gitRepoDir, { recursive: true, force: true })
+    rmSync(gitRepoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 
   // ==========================================
@@ -351,7 +646,7 @@ try {
 
     console.log("✓ Model map priority resolution verified (teamwork.json > agent files > defaults)")
   } finally {
-    rmSync(configTestDir, { recursive: true, force: true })
+    rmSync(configTestDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 
   // ==========================================
@@ -401,12 +696,12 @@ try {
   async function seedSessionDb(dbPath, rows) {
     mkdirSync(dirname(dbPath), { recursive: true })
     const ddl = `DROP TABLE IF EXISTS session_v2;
-      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, cost REAL,
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, title TEXT, time_created INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_suspended INTEGER, cost REAL,
         tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
         tokens_cache_read INTEGER, tokens_cache_write INTEGER);`
     const values = rows.map(
       (r) =>
-        `INSERT INTO session_v2 VALUES ('${r.id}', ${r.parent ? `'${r.parent}'` : "NULL"}, ${r.agent ? `'${r.agent}'` : "NULL"}, ${r.cost}, ${r.t.input}, ${r.t.output}, ${r.t.reasoning}, ${r.t.read}, ${r.t.write});`,
+        `INSERT INTO session_v2 (id, parent_id, agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write) VALUES ('${r.id}', ${r.parent ? `'${r.parent}'` : "NULL"}, ${r.agent ? `'${r.agent}'` : "NULL"}, ${r.cost}, ${r.t.input}, ${r.t.output}, ${r.t.reasoning}, ${r.t.read}, ${r.t.write});`,
     )
     if (sqliteBackend === "node:sqlite") {
       const { DatabaseSync } = await import("node:sqlite")
@@ -451,10 +746,11 @@ try {
             })
           },
         },
-        session: { get: async () => undefined },
+        session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
       },
       root,
     )
+    installTestTaskUpdate(tools, root)
     await tools.plan.execute(
       { sessionId: runId, topology: "iterative-coding", tasks: taskIds.map((id) => ({ id, agent: planAgent })) },
       { sessionID: ROOT_SES },
@@ -477,26 +773,27 @@ try {
     {
       const f = await attrFixture(RUN_A)
       await seedSessionDb(dbPath, [rootRow, workerRow(0.3, T1)])
+      await f.tools.task_update.execute({ sessionId: RUN_A, taskId: "alpha", status: "worker_active", round: 1 }, { sessionID: CHILD_SES })
       const res = await f.tools.cost.execute({ sessionId: RUN_A, taskId: "alpha" }, { sessionID: ROOT_SES })
       assert(res.content.includes("opencode database"), `spend must come from the session DB, got: ${res.content}`)
       const costs = JSON.parse(readFileSync(runFile(f.root, RUN_A, "costs.json"), "utf8"))
       assert.strictEqual(costs.byTask.alpha, 0.3, "subagent spend must bucket to the taskId")
-      assert.strictEqual(costs.byTask["team/worker"], undefined, "byTask['team/worker'] must NOT grow when a taskId is given")
+      assert.strictEqual(costs.byTask["team/worker"], undefined, "agent name must not be used as a task bucket when session lineage exists")
       assert.deepStrictEqual(Object.keys(costs.byTask), ["alpha"])
       assert.strictEqual(costs.spentUsd, 0.3)
       console.log("✓ non-root spend with taskId buckets to the task; byTask['team/worker'] does not grow")
     }
 
-    // --- 6b: the SAME fixture WITHOUT a taskId keeps the legacy agent-name bucket.
+    // --- 6b: the SAME fixture WITHOUT a taskId keeps child spend unattributed until task lineage exists.
     {
       const f = await attrFixture(RUN_B)
       await seedSessionDb(dbPath, [rootRow, workerRow(0.3, T1)])
       await f.tools.cost.execute({ sessionId: RUN_B }, { sessionID: ROOT_SES })
       const costs = JSON.parse(readFileSync(runFile(f.root, RUN_B, "costs.json"), "utf8"))
-      assert.strictEqual(costs.byTask["team/worker"], 0.3, "without a taskId, non-root spend must bucket by agent name")
-      assert.deepStrictEqual(Object.keys(costs.byTask), ["team/worker"], "no task bucket may appear without a taskId")
-      assert.deepStrictEqual(Object.keys(costs.byTaskTokens), ["team/worker"], "byTaskTokens keys must mirror byTask")
-      console.log("✓ without taskId, non-root spend still buckets by agent name (legacy regression guard)")
+      assert.strictEqual(costs.byTask._unattributed, 0.3, "unmapped child sessions must remain unattributed rather than being guessed from agent name")
+      assert.deepStrictEqual(Object.keys(costs.byTask), ["_unattributed"], "unmapped sessions must not be assigned to an arbitrary task")
+      assert.deepStrictEqual(Object.keys(costs.byTaskTokens), ["_unattributed"], "token buckets must follow session attribution")
+      console.log("✓ without taskId, unmapped child spend stays in the unattributed bucket")
     }
 
     // --- 6c: byTaskTokens SUMS per-session token deltas across the whole tree.
@@ -509,8 +806,12 @@ try {
       const CHILD2 = "ses_attr_worker2"
       const child2Row = (cost, t) => ({ id: CHILD2, parent: ROOT_SES, agent: "team/worker", cost, t })
       const T2 = { input: 300, output: 60, reasoning: 3, read: 10, write: 1 }
-      // Call 1: root(R1) + child1(T1) + child2(T2) => sum of all three.
+      // Call 1: both worker sessions belong to task alpha; root tokens remain in the coordinator bucket.
       await seedSessionDb(dbPath, [{ ...rootRow, t: ROOT_T1 }, workerRow(0.3, T1), child2Row(0.2, T2)])
+      const stateFile = runFile(f.root, RUN_C, "state.json")
+      const state = JSON.parse(readFileSync(stateFile, "utf8"))
+      state.sessionAttribution = { [CHILD_SES]: { taskId: "alpha", round: 1, role: "worker", agent: "team/worker" }, [CHILD2]: { taskId: "alpha", round: 2, role: "worker", agent: "team/worker" } }
+      writeFileSync(stateFile, JSON.stringify(state, null, 2) + "\n")
       await f.tools.cost.execute({ sessionId: RUN_C, taskId: "alpha" }, { sessionID: ROOT_SES })
       // Call 2: root grows by R2-R1, child1 grows by T1'-T1, child2 unchanged. Only deltas may be added.
       const ROOT_T2 = { input: 500, output: 100, reasoning: 5, read: 30, write: 3 }
@@ -522,13 +823,13 @@ try {
       ])
       await f.tools.cost.execute({ sessionId: RUN_C, taskId: "alpha" }, { sessionID: ROOT_SES })
       const costs = JSON.parse(readFileSync(runFile(f.root, RUN_C, "costs.json"), "utf8"))
-      assert.strictEqual(costs.byTask.alpha, 0.65, "cost must accumulate 0.3 + 0.2 + 0.15 delta")
-      // Expected = sum of all sessions' current totals: root(R2) + child1(T1') + child2(T2).
+      assert.strictEqual(costs.byTask.alpha, 0.65, "cost must accumulate only the two task-mapped worker session deltas")
+      // Only the two child sessions mapped to task alpha contribute to its token bucket.
       assert.deepStrictEqual(costs.byTaskTokens.alpha, {
-        input: 500 + 1500 + 300,
-        output: 100 + 300 + 60,
-        reasoning: 5 + 10 + 3,
-        cache: { read: 30 + 50 + 10, write: 3 + 5 + 1 },
+        input: 1500 + 300,
+        output: 300 + 60,
+        reasoning: 10 + 3,
+        cache: { read: 50 + 10, write: 5 + 1 },
       }, "byTaskTokens must SUM per-session token deltas across the tree")
       const bucket = costs.byTaskTokens.alpha
       assert.deepStrictEqual(Object.keys(bucket).sort(), ["cache", "input", "output", "reasoning"])
@@ -548,6 +849,7 @@ try {
       delete legacy.byTaskTokens
       writeFileSync(file, JSON.stringify(legacy, null, 2) + "\n")
       await seedSessionDb(dbPath, [rootRow, workerRow(0.3, T1)])
+      await f.tools.task_update.execute({ sessionId: RUN_D, taskId: "alpha", status: "worker_active", round: 1 }, { sessionID: CHILD_SES })
       const res = await f.tools.cost.execute({ sessionId: RUN_D, taskId: "alpha" }, { sessionID: ROOT_SES })
       assert(res.content.includes("Budget:"), `cost must complete without crashing, got: ${res.content}`)
       const costs = JSON.parse(readFileSync(file, "utf8"))
@@ -557,52 +859,49 @@ try {
     }
   })
 
-  // --- 6e: actor identity recorded in events.jsonl (explicit agent wins).
+  // --- 6e: actor identity is derived from the authenticated calling session.
   {
     const f = await attrFixture("20261018-000000-actor")
     const RUN = "20261018-000000-actor"
     const before = readEvents(f.root, RUN).length
-    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active", agent: "team/worker" })
-    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_done", agent: "team/worker" })
-    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "verifier_active", agent: "team/verifier" })
+    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active" }, { sessionID: "worker:" + RUN + ":alpha:r1" })
+    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_done" }, { sessionID: "worker:" + RUN + ":alpha:r1" })
+    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "verifier_active" }, { sessionID: "verifier:" + RUN + ":alpha:r1" })
     const events = readEvents(f.root, RUN)
     assert.strictEqual(events.length, before + 3, "exactly one event per transition")
     const [wa, wd, va] = events.slice(-3)
-    assert.strictEqual(wa.agent, "team/worker", "explicit team/worker must be the recorded actor")
+    assert.strictEqual(wa.agent, "team/worker", "authenticated worker session must be the recorded actor")
     assert.strictEqual(wd.agent, "team/worker")
-    assert.strictEqual(va.agent, "team/verifier", "explicit team/verifier must be the recorded actor")
-    console.log("✓ explicit agent (team/worker and team/verifier) is recorded as the actor in events.jsonl")
+    assert.strictEqual(va.agent, "team/verifier", "authenticated verifier session must be the recorded actor")
+    console.log("✓ authenticated worker/verifier session identity is recorded in events.jsonl")
   }
 
-  // --- 6f: with no explicit agent and no calling session, the plan-declared agent is the fallback.
+  // --- 6f: missing live session identity fails closed; plan agent is not an authentication fallback.
   {
     const RUN = "20261018-000000-plan"
     const f = await attrFixture(RUN, "team/worker")
-    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active" })
-    const last = readEvents(f.root, RUN).at(-1)
-    assert.strictEqual(last.agent, "team/worker", "plan-declared agent must be the fallback actor")
-    console.log("✓ plan-declared agent is the fallback actor when none is supplied")
+    const before = readEvents(f.root, RUN).length
+    const rejected = await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active" }, { sessionID: "unmapped-session" })
+    assert(rejected.content.startsWith("Error:"), "missing live caller identity must fail closed")
+    assert.strictEqual(readEvents(f.root, RUN).length, before, "missing caller identity must not mutate events")
+    console.log("✓ missing session lookup fails closed (mock session registry)")
   }
 
-  // --- 6g: a garbage agent with control characters cannot inject a second JSONL line.
+  // --- 6g: caller-supplied actor identity cannot override the authenticated session.
   {
     const RUN = "20261018-000000-inject"
     const f = await attrFixture(RUN)
     const file = runFile(f.root, RUN, "events.jsonl")
-    const linesBefore = readFileSync(file, "utf8").split("\n").filter((l) => l !== "").length
-    const garbage = 'team/worker\n{"event":"injected"}\u2028FAKE'
-    await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active", agent: garbage })
+    const before = readEvents(f.root, RUN).length
+    const rejected = await f.tools.task_update.execute({ sessionId: RUN, taskId: "alpha", status: "worker_active", agent: "team/verifier" }, { sessionID: "worker:" + RUN + ":alpha:r1" })
+    assert(rejected.content.startsWith("Error:"), "caller-supplied actor identity must not be trusted")
+    assert.strictEqual(readEvents(f.root, RUN).length, before, "rejected spoofed actor must not append an event")
     const raw = readFileSync(file, "utf8")
-    const physical = raw.split("\n").filter((l) => l !== "")
-    assert.strictEqual(physical.length, linesBefore + 1, "the garbage agent must add exactly one physical line")
-    for (const line of physical) assert.doesNotThrow(() => JSON.parse(line), `every line must parse: ${line}`)
-    assert(!raw.includes("\u2028"), "no raw line separator may reach events.jsonl")
-    // Sanitised value, not the raw garbage: control characters become spaces.
-    assert.strictEqual(JSON.parse(physical.at(-1)).agent, 'team/worker {"event":"injected"} FAKE', "agent must be recorded sanitised")
-    console.log("✓ garbage agent with newline cannot inject a second JSONL line; recorded value is sanitised")
+    for (const line of raw.split("\n").filter(Boolean)) assert.doesNotThrow(() => JSON.parse(line))
+    console.log("✓ caller-supplied agent spoofing is rejected before events.jsonl is changed (mock session registry)")
   }
 } finally {
-  rmSync(testDir, { recursive: true, force: true })
+  rmSync(testDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
 }
 
 // ==========================================
@@ -639,10 +938,11 @@ try {
               await cb({ namespace: () => {}, add: (tool) => (tools[tool.name] = tool) })
             },
           },
-          session: { get: async () => undefined },
+          session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
         },
         root,
       )
+      installTestTaskUpdate(tools, root)
       const planRes = await tools.plan.execute({ sessionId: runId, topology: "iterative-coding", tasks: taskIds.map((id) => ({ id })) }, {})
       assert(planRes.content.startsWith("Planned"), `fixture plan must succeed: ${planRes.content}`)
       return { root, tools }
@@ -690,7 +990,7 @@ try {
       const f = await fixture(RUN)
       for (const id of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
         const r = await f.tools.task_update.execute({ sessionId: RUN, taskId: id, status: "worker_active" }, {})
-        assert(r.content.startsWith("Error: Task"), `task_update('${id}') for an absent task must be refused: ${r.content}`)
+        assert(r.content.startsWith("Error:"), `task_update('${id}') for an absent or unsafe task must be refused: ${r.content}`)
       }
       assert.deepStrictEqual(Object.keys(stateOf(f.root, RUN).tasks), ["alpha"], "state.json must gain no phantom task")
       console.log("✓ task_update for an absent 'constructor'/'__proto__' injects no phantom task")
@@ -768,20 +1068,21 @@ try {
       } else {
         const { DatabaseSync } = await import("node:sqlite")
         const RUN = "20261018-000000-sec1h"
-        const f = await fixture(RUN)
+        const f = await fixture(RUN, ["constructor"])
         const dbPath = join(home7, "data", "opencode", "opencode.db")
         mkdirSync(dirname(dbPath), { recursive: true })
         const db = new DatabaseSync(dbPath)
         try {
           db.exec(`DROP TABLE IF EXISTS session_v2;
-            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, cost REAL,
+            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, title TEXT, time_created INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_suspended INTEGER, cost REAL,
               tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
               tokens_cache_read INTEGER, tokens_cache_write INTEGER);
-            INSERT INTO session_v2 VALUES ('ses_sec1_root', NULL, 'sentinel', 0, 0, 0, 0, 0, 0);
-            INSERT INTO session_v2 VALUES ('ses_sec1_worker', 'ses_sec1_root', 'team/worker', 0.3, 1000, 200, 10, 50, 5);`)
+            INSERT INTO session_v2 VALUES ('ses_sec1_root', NULL, 'sentinel', NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0);
+            INSERT INTO session_v2 VALUES ('ses_sec1_worker', 'ses_sec1_root', 'team/worker', NULL, NULL, NULL, NULL, NULL, NULL, 0.3, 1000, 200, 10, 50, 5);`)
         } finally {
           db.close()
         }
+        await f.tools.task_update.execute({ sessionId: RUN, taskId: "constructor", status: "worker_active", round: 1 }, { sessionID: "ses_sec1_worker" })
         const res = await f.tools.cost.execute({ sessionId: RUN, taskId: "constructor" }, { sessionID: "ses_sec1_root" })
         assert(!res.content.includes("NaN"), `no NaN in breakdown: ${res.content}`)
         const costs = costsOf(f.root, RUN)
@@ -798,6 +1099,119 @@ try {
       }
     }
 
+    // --- 7j: recovery is Sentinel-only, refuses live sessions, reattaches completed workers, requeues orphans, and is replay-idempotent.
+    {
+      const savedRecoveryXdg = process.env.XDG_DATA_HOME
+      const recoveryRoot = mkdtempSync(join(tmpdir(), "recovery-engine-"))
+      const recoveryData = join(recoveryRoot, "data")
+      const dbPath = join(recoveryData, "opencode", "opencode.db")
+      mkdirSync(dirname(dbPath), { recursive: true })
+      process.env.XDG_DATA_HOME = recoveryData
+      try {
+      const { DatabaseSync } = await import("node:sqlite")
+      const recoveryTools = {}
+      const sessionInfo = new Map()
+      const recoveryCtx = {
+        tool: { transform: async (cb) => cb({ namespace: () => {}, add: (tool) => (recoveryTools[tool.name] = tool) }) },
+        session: { get: async ({ sessionID }) => {
+          if (typeof sessionID === "string" && sessionID.startsWith("sentinel:")) return { agent: "team/sentinel", model: "test/model" }
+          return sessionInfo.get(sessionID)
+        } },
+      }
+      await registerTeamworkTools(recoveryCtx, recoveryRoot)
+      assert(recoveryTools.recover, "recover tool must be registered")
+      const seedRecoveryDb = (rootId, childId, childState) => {
+        const db = new DatabaseSync(dbPath)
+        try {
+          db.exec("DROP TABLE IF EXISTS session_v2; CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT, title TEXT, time_created INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_suspended INTEGER, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER)")
+          const insert = db.prepare("INSERT INTO session_v2 (id,parent_id,agent,title,time_created,time_busy,time_idle,idle_outcome,time_suspended,cost,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+          insert.run(rootId, null, "team/sentinel", "Teamwork run", Date.now(), Date.now(), null, null, null, 0, 0, 0, 0, 0, 0)
+          insert.run(childId, rootId, "team/worker", "Task alpha", Date.now(), Date.now(), childState.timeIdle, childState.idleOutcome, null, 0.1, 10, 2, 0, 0, 0)
+        } finally { db.close() }
+      }
+      const makeRecoveryRun = (runId, rootId, childId, round = 1) => {
+        const dir = join(recoveryRoot, ".opencode", "teamwork", runId)
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, "plan.dag.json"), JSON.stringify({ sessionId: runId, tasks: [{ id: "alpha", agent: "team/worker" }] }))
+        writeFileSync(join(dir, "state.json"), JSON.stringify({ sessionId: runId, phase: "DISPATCH", tasks: { alpha: { status: "worker_active", round, branch: "teamwork/" + runId + "-alpha", workerSessionId: childId, workerAgent: "team/worker", workerStartedAt: new Date().toISOString() } }, sessionAttribution: { [childId]: { taskId: "alpha", round, role: "worker", agent: "team/worker" } } }))
+        writeFileSync(join(dir, "costs.json"), JSON.stringify({ sessionId: runId, rootSessionIds: [rootId], budgetUsd: 5, spentUsd: 0, byTask: {}, byTaskTokens: {}, byAgent: {} }))
+        writeFileSync(join(dir, "snapshots.json"), JSON.stringify({ sessionId: runId, rootSessionIds: [rootId], bySession: {} }))
+        return dir
+      }
+      const readState = (dir) => JSON.parse(readFileSync(join(dir, "state.json"), "utf8"))
+      const eventCount = (dir) => existsSync(join(dir, "events.jsonl")) ? readFileSync(join(dir, "events.jsonl"), "utf8").split("\n").filter(Boolean).length : 0
+
+      // A worker cannot invoke recovery.
+      {
+        const runId = "20261018-000000-recover-auth"
+        const rootId = "ses_recover_auth_root"
+        const childId = "ses_recover_auth_worker"
+        const dir = makeRecoveryRun(runId, rootId, childId)
+        const refused = await recoveryTools.recover.execute({ sessionId: runId, taskId: "alpha", reason: "QA" }, { sessionID: childId })
+        assert(refused.content.includes("only the authenticated Sentinel"), "non-Sentinel recovery must fail closed")
+        assert.strictEqual(readState(dir).tasks.alpha.status, "worker_active")
+        assert.strictEqual(eventCount(dir), 0)
+      }
+
+      // A live worker session is never requeued.
+      {
+        const runId = "20261018-000000-recover-live"
+        const rootId = "ses_recover_live_root"
+        const childId = "ses_recover_live_worker"
+        const dir = makeRecoveryRun(runId, rootId, childId)
+        seedRecoveryDb(rootId, childId, { timeIdle: null, idleOutcome: null })
+        sessionInfo.set(childId, { agent: "team/worker", time_idle: null, idle_outcome: null })
+        const refused = await recoveryTools.recover.execute({ sessionId: runId, taskId: "alpha", reason: "QA" }, { sessionID: "sentinel:" + runId })
+        assert(refused.content.includes("still match task alpha"), "live session must block recovery")
+        assert.strictEqual(readState(dir).tasks.alpha.status, "worker_active")
+        assert.strictEqual(eventCount(dir), 0)
+      }
+
+      // A uniquely identified completed worker is reattached once; replay has no second event.
+      {
+        const runId = "20261018-000000-recover-reattach"
+        const rootId = "ses_recover_reattach_root"
+        const childId = "ses_recover_reattach_worker"
+        const dir = makeRecoveryRun(runId, rootId, childId)
+        seedRecoveryDb(rootId, childId, { timeIdle: Date.now(), idleOutcome: "succeeded" })
+        const args = { sessionId: runId, taskId: "alpha", reason: "QA completed child" }
+        const first = await recoveryTools.recover.execute(args, { sessionID: "sentinel:" + runId })
+        assert.strictEqual(first.status, "worker_active")
+        assert.strictEqual(readState(dir).tasks.alpha.recovery.reattachedSessionId, childId)
+        assert.strictEqual(eventCount(dir), 1)
+        const replay = await recoveryTools.recover.execute(args, { sessionID: "sentinel:" + runId })
+        assert.strictEqual(replay.idempotent, true, "reattach replay must be idempotent")
+        assert.strictEqual(eventCount(dir), 1, "reattach replay must not append a second terminal/recovery event")
+      }
+
+      // An orphaned round 2 worker is requeued as verified_fail round 1; replay is idempotent.
+      {
+        const runId = "20261018-000000-recover-requeue"
+        const rootId = "ses_recover_requeue_root"
+        const childId = "ses_recover_requeue_worker"
+        const dir = makeRecoveryRun(runId, rootId, childId, 2)
+        seedRecoveryDb(rootId, childId, { timeIdle: Date.now(), idleOutcome: "error" })
+        sessionInfo.set(childId, { agent: "team/worker", time_idle: Date.now(), idle_outcome: "error" })
+        const args = { sessionId: runId, taskId: "alpha", reason: "QA crashed child" }
+        const first = await recoveryTools.recover.execute(args, { sessionID: "sentinel:" + runId })
+        const afterFirst = readState(dir)
+        assert.strictEqual(first.status, "verified_fail")
+        assert.strictEqual(first.round, 1)
+        assert.strictEqual(afterFirst.tasks.alpha.round, 1)
+        assert.strictEqual(afterFirst.sessionAttribution[childId].status, "orphaned")
+        assert.strictEqual(eventCount(dir), 1)
+        const replay = await recoveryTools.recover.execute(args, { sessionID: "sentinel:" + runId })
+        assert.strictEqual(replay.idempotent, true, "orphan requeue replay must be idempotent")
+        assert.strictEqual(eventCount(dir), 1, "orphan requeue replay must not append a second event")
+      }
+      console.log("PASS recovery: Sentinel-only, live-session guard, reattach, requeue round, idempotent replay")
+      } finally {
+        if (savedRecoveryXdg === undefined) delete process.env.XDG_DATA_HOME
+        else process.env.XDG_DATA_HOME = savedRecoveryXdg
+        rmSync(recoveryRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      }
+    }
+
     // --- 7i: Object.prototype was never modified by any of the above.
     assert.strictEqual(protoSnapshot(), protoBefore, "Object.prototype must have no new or removed own keys")
     assert.strictEqual(({}).spentUsd, undefined, "no global pollution via spentUsd")
@@ -808,6 +1222,6 @@ try {
       if (saved7[k] === undefined) delete process.env[k]
       else process.env[k] = saved7[k]
     }
-    rmSync(testDir7, { recursive: true, force: true })
+    rmSync(testDir7, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
 }
