@@ -63,6 +63,14 @@ for (const file of agents) {
   if (file === "sentinel.md" && !/^mode:\s*all\s*$/m.test(fm[1])) {
     fail(path, "must use mode: all so BMad Loop can invoke Sentinel as a native child while retaining /teamwork primary mode")
   }
+  if (file === "sentinel.md") {
+    if (text.includes("maxConcurrentWorkers: 8") || text.includes("$20") || text.includes('budgetSource: "default"')) {
+      fail(path, "contains an unauthorized worker-cap escalation or invented default USD budget")
+    }
+    if (!text.includes("No default numeric budget cap exists") || !text.includes("currently 5")) {
+      fail(path, "must state the no-default-budget and current five-worker project policy")
+    }
+  }
   for (const key of ["description", "mode", "model"]) {
     if (!new RegExp(`^${key}:`, "m").test(fm[1])) fail(path, `frontmatter missing '${key}'`)
   }
@@ -89,6 +97,9 @@ for (const file of agents) {
 // Plugin: commands must consume $ARGUMENTS and not use old paths
 const plugin = read(pluginFile)
 if (plugin.includes(".teamwork-runs")) fail(pluginFile, "old artifact root")
+if (plugin.includes("maxConcurrentWorkers: 8") || plugin.includes("$20") || plugin.includes("default $20")) {
+  fail(pluginFile, "command template contains an unauthorized worker-cap escalation or invented default USD budget")
+}
 const argCount = (plugin.match(/\$ARGUMENTS/g) || []).length
 const cmdCount = (plugin.match(/name:\s*"/g) || []).length
 if (argCount < 1) fail(pluginFile, "no $ARGUMENTS substitution found")
@@ -113,6 +124,7 @@ if (existsSync(toolsFile)) {
   if (!/realpathSync\(/.test(t)) fail(toolsFile, "no realpath containment check (symlink escape)")
   if (!/lstatSync\(/.test(t)) fail(toolsFile, "no lstat check (symlinked run dir)")
   if (!/permission\?\.hook|permission\.hook/.test(t)) fail(toolsFile, "no permission hook found")
+  if (t.includes("budgetUsd ?? 20") || t.includes("costs.budgetUsd ?? 20")) fail(toolsFile, "must not invent a default USD budget")
 }
 
 // No unquoted session-id / command substitution in a git command (injection).

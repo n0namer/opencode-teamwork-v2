@@ -126,6 +126,11 @@ try {
     ],
   })
   assert(planRes.content.includes("Planned 2 task(s)"), "Plan should create 2 tasks")
+  const defaultCosts = JSON.parse(readFileSync(join(testDir, ".opencode", "teamwork", "20261018-000000-test", "costs.json"), "utf8"))
+  assert.strictEqual(defaultCosts.budgetUsd, null, "omitting budgetUsd must not invent a numeric cap")
+  assert.strictEqual(defaultCosts.budgetSource, "unspecified", "omitted budget must be marked unspecified")
+  assert(planRes.content.includes("Budget cap: not configured"), "plan output must disclose that no cap is configured")
+
   const phaseStateFile = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "state.json")
   const phaseState = JSON.parse(readFileSync(phaseStateFile, "utf8"))
   const originalPhase = phaseState.phase
@@ -134,6 +139,24 @@ try {
   assert(describeRun(testDir).includes("phase BLOCKED_BY_SECURITY"), "run status must preserve the actual security-blocked phase")
   phaseState.phase = originalPhase
   writeFileSync(phaseStateFile, JSON.stringify(phaseState, null, 2))
+  const explicitBudgetId = "20261018-000000-budg"
+  const explicitPlan = await registeredTools.plan.execute({ sessionId: explicitBudgetId, topology: "small-focused", budgetUsd: 12.5, budgetSource: "manual", tasks: [{ id: "one" }] })
+  const explicitCosts = JSON.parse(readFileSync(join(testDir, ".opencode", "teamwork", explicitBudgetId, "costs.json"), "utf8"))
+  assert.strictEqual(explicitCosts.budgetUsd, 12.5, "an explicit budget must be preserved")
+  assert.strictEqual(explicitCosts.budgetSource, "manual")
+  assert(explicitPlan.content.includes("Budget: $12.5"), "explicit budget must be shown")
+  const legacyBudgetId = "20261018-000000-legb"
+  await registeredTools.plan.execute({ sessionId: legacyBudgetId, topology: "small-focused", tasks: [{ id: "one" }] })
+  const legacyBudgetFile = join(testDir, ".opencode", "teamwork", legacyBudgetId, "costs.json")
+  const legacyBudget = JSON.parse(readFileSync(legacyBudgetFile, "utf8"))
+  legacyBudget.budgetUsd = 20
+  legacyBudget.budgetSource = "default"
+  writeFileSync(legacyBudgetFile, JSON.stringify(legacyBudget, null, 2))
+  const resumedLegacy = await registeredTools.plan.execute({ sessionId: legacyBudgetId, topology: "small-focused", tasks: [{ id: "one" }] })
+  const migratedBudget = JSON.parse(readFileSync(legacyBudgetFile, "utf8"))
+  assert.strictEqual(migratedBudget.budgetUsd, null, "legacy invented default budget must be cleared on resume")
+  assert.strictEqual(migratedBudget.budgetSource, "unspecified")
+  assert(resumedLegacy.content.includes("Budget cap: not configured"))
 
   // Log a known pitfall for T1
   await registeredTools.pitfall.execute({
@@ -859,15 +882,27 @@ try {
       await seedSessionDb(dbPath, [rootRow, workerRow(0.3, T1)])
       await f.tools.task_update.execute({ sessionId: RUN_D, taskId: "alpha", status: "worker_active", round: 1 }, { sessionID: CHILD_SES })
       const res = await f.tools.cost.execute({ sessionId: RUN_D, taskId: "alpha" }, { sessionID: ROOT_SES })
-      assert(res.content.includes("Budget:"), `cost must complete without crashing, got: ${res.content}`)
+      assert(res.content.includes("Budget cap: not configured"), `cost must report no configured cap, got: ${res.content}`)
       const costs = JSON.parse(readFileSync(file, "utf8"))
       assert.strictEqual(costs.byTask.alpha, 0.3)
       assert.strictEqual(costs.byTaskTokens.alpha.input, 1000, "a legacy costs.json must gain the byTaskTokens bucket")
       console.log("✓ pre-existing costs.json without byTaskTokens is tolerated")
     }
+
+    // --- 6e: an explicitly authorized budget remains an active cost guard.
+    {
+      const RUN_E = "20261018-000000-attr5"
+      const f = await attrFixture(RUN_E)
+      await f.tools.plan.execute({ sessionId: RUN_E, topology: "iterative-coding", budgetUsd: 1, budgetSource: "manual", tasks: [{ id: "alpha" }] }, { sessionID: ROOT_SES })
+      await seedSessionDb(dbPath, [rootRow, workerRow(0.85, T1)])
+      const res = await f.tools.cost.execute({ sessionId: RUN_E }, { sessionID: ROOT_SES })
+      assert.strictEqual(res.pct, 85, "explicit budget percentage must be calculated")
+      assert.strictEqual(res.shouldHalt, true, "explicit budget at 80% must trigger the guard")
+      assert(res.content.includes("85% of explicit budget used"))
+    }
   })
 
-  // --- 6e: actor identity is derived from the authenticated calling session.
+  // --- 6f: actor identity is derived from the authenticated calling session.
   {
     const f = await attrFixture("20261018-000000-actor")
     const RUN = "20261018-000000-actor"

@@ -39,12 +39,12 @@ Look in \`.opencode/teamwork/\` for a recent \`prompt_draft.md\`. If you find on
 
 Then:
 
-0. Budget preflight: call \`teamwork_budget\`. If it reports console-credit budgeting applies (opencode/ models + opencode_console connected), call \`opencode_console_get_usage\`, compute \`remaining = min(limitDollars - spentDollars)\`, and ASK THE USER whether to use the FULL remaining budget or PARTIAL (half). Pass the choice to \`teamwork_plan\` as \`budgetUsd\` with \`budgetSource: "credits"\`.
+0. Budget preflight: call `teamwork_budget`. If console-credit budgeting applies (opencode/ models + opencode_console connected), read usage and ask the user whether to use the full or partial amount; pass only that explicit amount to `teamwork_plan` with `budgetSource: "credits"`. Otherwise omit `budgetUsd` unless the user or approved project policy supplied a numeric budget. There is no default numeric budget cap.
 1. Load the spec and call \`teamwork_plan\` to create the run and obtain the canonical \`SESSION_ID\`. Never use a session id read from a file. Then call \`teamwork_worktree\` with action=setup, role=sentinel. Do not run \`git worktree\` manually. If the root is not a Git repo or was not clean at planning time, stop before dispatch and report that integration is blocked.
 2. Build the task DAG with \`teamwork_plan\`, setting \`maxConcurrentWorkers: 5\` initially. The plan is the dependency source of truth; \`teamwork_next\` enforces the available worker slots.
 3. Dispatch up to \`workerCapacity.available\` ready workers in parallel. Before each launch, Sentinel calls \`teamwork_worktree\` with action=setup, role=worker, taskId=<id>; pass the returned exact branch and worktree path to that worker. Each worker gets its own scoped \`spec.json\` with canonical run ID, task ID, round, branch, worktree path, base branch, acceptance criteria, local checks, and \`runDir\`. The worker records \`worker_active\` and \`worker_done\` with its execution receipt.
 4. Reconcile and refill immediately after each worker completion: call \`teamwork_cost\`, then \`teamwork_next\`; dispatch the newly returned ready task(s) without waiting for the rest of the batch. After each launch, call \`teamwork_next\` for live \`workerSessions\` readback. Count only distinct live child session IDs with the expected agent role.
-5. After five distinct worker sessions are simultaneously live and their execution overlaps, call \`teamwork_next({ maxConcurrentWorkers: 8 })\` to request the higher cap. The tool verifies five live worker sessions before accepting the increase. Continue the same bounded refill loop up to eight and record at least three immediate refills.
+5. Keep `maxConcurrentWorkers` at the active project cap (Vacancy Radar currently 5). Do not request a higher cap unless the user explicitly authorizes it and project policy is updated.
 6. Dispatch verifiers against each worker diff in the existing worker worktree (read-only; no second checkout). The verifier calls \`teamwork_task_update\` for \`verifier_active\`, writes \`runDir/verify/<taskId>-round-<round>.json\` with taskId, round, commitSha, status, passedChecks, totalChecks, fatalFindings, and checks, then submits \`verified_pass\` or \`verified_fail\` with the matching verification receipt and feedback.
 7. If FAIL, send the verifier's \`feedback_for_worker.md\` back to the worker for the next round. Loop until PASS, maxRounds, or budget exhausted.
 8. After each \`verified_pass\`, call \`teamwork_next\`. For every \`readyForTaskAudit\` item, dispatch \`@team/security-auditor\` with scope=task, taskId, exact branch, and exact commitSha. Only after a PASS receipt bound to that SHA may Sentinel call \`teamwork_worktree\` with action=merge. Never use shell/manual \`git merge\`. Dependent tasks are dispatchable only after their dependency merge receipts are accepted.
@@ -53,7 +53,7 @@ Then:
 
 Hard caps (override in the spec if the user asks):
 - 4 rounds per task (6 for proof, 1 for small-focused, 24h for massive-proof)
-- Budget: derived from opencode_console credits when available (full or partial, per the user), else the default $20 session budget
+- Budget: use only explicitly approved values or user-approved console credits. If no numeric budget is supplied, leave the cap unset and track actual spend; do not invent a default USD cap.
 
 When done, write \`.opencode/teamwork/<session-id>/final.md\` and present. Tell the user:
 - Which topology you chose

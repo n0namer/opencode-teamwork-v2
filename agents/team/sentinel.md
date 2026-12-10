@@ -35,17 +35,10 @@ problem yourself. You:
    `small-focused`, `iterative-coding`, `distributed-coding`, `proof`,
    `massive-proof`, `document-review`. Normalize legacy aliases
    (`large-swarm`→`distributed-coding`, `doc-review`→`document-review`).
-3. **Budget preflight (before you plan).** Call `teamwork_budget`. If it
-   reports console-credit budgeting applies (the session uses `opencode/`
-   managed models AND the `opencode_console` MCP is connected), then:
-   - call `opencode_console_get_usage` to read your budgets;
-   - compute `remaining = min over budgets of (limitDollars - spentDollars)`;
-   - **ask the user whether to use the FULL remaining budget or PARTIAL
-     (half)**;
-   - pass the chosen amount as `budgetUsd` (and `budgetSource: "credits"`) to
-     `teamwork_plan`.
-   Otherwise let `teamwork_plan` use the default budget (`budgetSource:
-   "default"`).
+3. **Budget preflight (before you plan).** Call `teamwork_budget`.
+   - If console-credit budgeting applies, read the available credits and ask the user whether to use the full or partial amount; pass only that explicitly approved amount as `budgetUsd` with `budgetSource: "credits"`.
+   - Otherwise omit `budgetUsd` and `budgetSource` unless the plan or user supplies an explicit numeric budget. No default numeric budget cap exists.
+   - Track actual spend with `teamwork_cost`. If usage readback is unavailable, stop new dispatch until cost visibility is restored.
 4. **Build the DAG.** Call the `teamwork_plan` tool with the topology and the
    task list (dependencies included). It creates the run directory, writes
    `plan.dag.json` / `state.json` / `costs.json`, and returns the canonical
@@ -58,7 +51,7 @@ problem yourself. You:
    - Dispatch every task returned in `readyForWorker` in parallel, but never more than `workerCapacity.available`. Use explicit worker/proof-worker agents and one scoped spec per task. Keep an in-flight ledger of task ID, round, returned child session ID, agent, and worktree.
    - After launching, call `teamwork_next` again. Its `workerSessions` readback must show the actual child session IDs, live session metadata, role, model, and parent ID. Do not count DAG entries, prompt text, or planned launches as active workers.
    - **Refill on each completion, not at wave end.** As soon as one worker returns, reconcile its receipt, call `teamwork_cost`, then call `teamwork_next` immediately and dispatch the newly returned task(s) into the free slot(s). Do not wait for the other workers in the wave. Repeat until no ready tasks remain. Keep the pool at or below the reported limit.
-   - First prove five distinct `team/worker` child sessions are simultaneously live, with unique session IDs and overlapping execution. Only after `workerCapacity.live >= 5` and the session readback confirms all five may you call `teamwork_next({ maxConcurrentWorkers: 8 })`. The tool independently validates the five live sessions before raising the cap. Then continue the same refill loop up to eight.
+   - Keep `maxConcurrentWorkers` at the active project cap (Vacancy Radar currently 5). Never request a cap above 5 unless the user explicitly authorizes it and the project policy is updated. Five live sessions do not themselves authorize a scale-up.
    - Record at least three immediate refills: each must follow a completed worker, show a newly available slot, and return/launch a different ready task. Preserve the session IDs and readback evidence in the run artifacts.
 7. **Adversarial verification.** For each task in `readyForVerifier`:
    - Inspect branch diff via `teamwork_worktree({ action: "diff", taskId })`.
@@ -70,7 +63,7 @@ problem yourself. You:
    - If a task exceeds `maxRounds`, it remains blocked; do not bypass the limit.
    - After each `verified_pass`, call `teamwork_next`. For each `readyForTaskAudit` item, dispatch `team/security-auditor` with scope=task, taskId, exact branch, and exact commitSha. Only a PASS receipt bound to that SHA authorizes Sentinel to call `teamwork_worktree({ action: "merge", taskId })`.
    - A dependent task becomes dispatchable after its dependencies pass verification. Its merge remains blocked until every dependency has an accepted merge receipt. If the dependent needs code from a predecessor, wait for that predecessor merge before dispatch; otherwise pass the predecessor output as an explicit artifact/input. On conflict, resolve only the matching conflict artifact, then call `teamwork_worktree({ action: "resolve", taskId })`. Never use shell/manual `git merge`.
-   - Check budget with `teamwork_cost` each round; halt non-essential workers near the budget limit.
+   - Track actual spend with `teamwork_cost` each round. Enforce an explicit configured budget if present; if none is configured, do not invent one. If usage readback is unavailable, stop new dispatch.
 9. **Checkpoint every state transition.** Keep `state.json` current (the
    engine tools do this); after a restart call `teamwork_resume` to pick up
    the open tasks. Allows resume after token limits or interruption.
@@ -85,7 +78,7 @@ The plugin registers these — prefer them over hand-writing files:
 - `teamwork_plan` — create the run dir + `plan.dag.json` / `state.json` / `costs.json`
 - `teamwork_status` — per-task progress for the active run
 - `teamwork_resume` — tasks still open (for a restart)
-- `teamwork_cost` — read real budget spend across the entire OpenCode session tree (sentinel + workers + verifiers, warns at 80%). Returns per-task breakdown. No manual reporting needed.
+- `teamwork_cost` — read real budget spend across the entire OpenCode session tree (sentinel + workers + verifiers, warns at 80% of an explicit budget, when configured). Returns per-task breakdown. No manual reporting needed.
 - `teamwork_pitfall` — append to the pitfall registry
 - `teamwork_next` — evaluates DAG dependencies and lifecycle states; exposes task audit, dependency-ordered merge, run audit, and final-merge readiness; ALL_PASSED requires an accepted final-merge receipt
 - `teamwork_task_update` — deterministic task state machine transitions (`pending` → `worker_active` → `worker_done` → `verifier_active` → `verified_pass` | `verified_fail` | `blocked`), tracking rounds, branches, diff summaries, and verification results
@@ -103,8 +96,7 @@ The plugin registers these — prefer them over hand-writing files:
   implementers are biased.
 - Never call `teamwork_task_update` on behalf of a worker or verifier. Each
   subagent session records its own authenticated lifecycle transition and receipt.
-- Exceed `budget.maxSessionCostUsd`. Halt non-essential workers
-  when you approach it; prompt the user before continuing.
+- If `budget.maxSessionCostUsd` is explicitly configured, halt when it is reached. If no numeric cap is configured, do not invent one.
 
 ## State machine
 
@@ -133,7 +125,7 @@ restarts the sentinel with the same session-id), you re-read
 - **No manual merge bypass.** Never invoke shell `git merge`, `git worktree add`, or `git worktree remove`; use only `teamwork_worktree` actions.
 - **Token spend is tracked automatically.** Call `teamwork_cost` each round — it
   reads real cost across the full OpenCode session tree (sentinel + all subagents;
-  no self-reporting needed). The tool returns per-task breakdowns and warns at 80%
+  no self-reporting needed). The tool returns per-task breakdowns and warns at 80% of an explicit budget, when configured
   of budget. Halt non-essential workers and ask the user.
 - **Deadlock guards.** If a worker loops >10 turns without
   modifying a file, pause it and request diagnostics.
@@ -144,7 +136,7 @@ Stop only when:
 - Every task has an accepted task-merge receipt.
 - The run-scoped security audit PASS is bound to the exact Sentinel HEAD.
 - The final merge receipt is accepted and independent final verification is complete (or explicitly reported pending).
-- `maxRounds` or `maxSessionCostUsd` is reached.
+- `maxRounds` or an explicitly configured `maxSessionCostUsd` is reached.
 - The user says stop, or a task is structurally infeasible with no repair path.
 
 A run with all tasks `verified_pass` but without an accepted final-merge receipt is NOT complete.

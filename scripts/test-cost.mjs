@@ -43,6 +43,8 @@ try {
     {
       sessionId: "20261204-cost-attribution",
       topology: "small-focused",
+      budgetUsd: 2,
+      budgetSource: "manual",
       tasks: [{ id: "task-1" }, { id: "task-2" }],
     },
     { sessionID: "ses_eda9eef41ffe6AwWb3fM1kvOnz" },
@@ -112,10 +114,13 @@ try {
   )
 
   const costOffline = await offlineTools.cost.execute({ addUsd: 1.5, taskId: "T1" }, { sessionID: "ses_offline_test" })
+  assert(costOffline.content.includes("Budget cap: not configured"), "manual fallback must not invent a budget cap")
   assert(costOffline.content.includes("spent: $1.5"), "Should record 1.5 in manual fallback mode")
+  assert.strictEqual(costOffline.pct, null)
+  assert.strictEqual(costOffline.shouldHalt, false)
   assert(costOffline.content.includes("manual (client unavailable)"), "Source should be manual")
 
-  // 5. Unknown usage blocks the budget gate instead of reporting a false $0.
+  // 5. Unknown usage blocks the cost-visibility gate instead of reporting a false $0.
   await offlineTools.plan.execute({ sessionId: "20261204-unknown-usage", tasks: [{ id: "task-1" }] }, { sessionID: "ses_unknown_root" })
   const unknown = await offlineTools.cost.execute({ sessionId: "20261204-unknown-usage" }, { sessionID: "ses_unknown_root" })
   assert.strictEqual(unknown.status, "UNKNOWN")

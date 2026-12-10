@@ -918,12 +918,17 @@ export function describeRun(root: string): string | undefined {
   const phase = PHASES.has(state.phase) ? state.phase : "UNKNOWN"
   const costs = readJson<any>(join(run, "costs.json"), undefined)
   let costLine = "Cost: unknown."
-  if (costs && typeof costs.budgetUsd === "number") {
-    const budget = costs.budgetUsd
+  if (costs && typeof costs.spentUsd === "number") {
     const spent = Number(costs.spentUsd) || 0
-    const pct = budget ? Math.floor((spent / budget) * 100) : 0
-    costLine = `Cost: $${spent} of $${budget} (${pct}%)${pct >= 80 ? " — near budget, halt non-essential workers" : ""}.`
+    if (typeof costs.budgetUsd === "number") {
+      const budget = costs.budgetUsd
+      const pct = budget > 0 ? Math.floor((spent / budget) * 100) : 0
+      costLine = `Cost: $${spent} of $${budget} (${pct}%)${pct >= 80 ? " - near explicit budget" : ""}.`
+    } else {
+      costLine = `Cost: $${spent} (no budget cap configured).`
+    }
   }
+
   return [
     `[teamwork] active run ${id} — phase ${phase}.`,
     `Tasks: ${pass}/${tasks.length} pass, ${fail} fail. Open pitfalls: ${pitfalls}${pitfallSuffix}.`,
@@ -987,9 +992,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         properties: {
           sessionId: { type: "string", description: "Reuse an existing session id; omit to create one." },
           topology: { type: "string", description: "small-focused | iterative-coding | distributed-coding | proof | massive-proof | document-review" },
-          budgetUsd: { type: "number", description: "Run budget in USD. When using opencode/ models + opencode_console, derive this from credits (full or partial, per the user's choice)." },
-          budgetSource: { type: "string", description: "Where the budget came from: credits | default | manual." },
-          maxConcurrentWorkers: { type: "number", description: "Worker pool cap, 1–8; defaults to 5. Increase to 8 only after five live workers are read back." },
+          budgetUsd: { type: "number", description: "Optional explicit run budget in USD. Omit when no numeric budget was authorized; no default cap is applied." },
+          budgetSource: { type: "string", description: "Where an explicit budget came from: credits | manual | explicit-policy | unspecified." },
+          maxConcurrentWorkers: { type: "number", description: "Worker pool cap, 1-8; defaults to 5. Raising above 5 requires explicit user authorization and live session readback; never exceed the active project/user cap." },
           tasks: {
             type: "array",
             items: {
@@ -1110,7 +1115,9 @@ export async function registerTeamworkTools(ctx: any, root: string) {
             updatedAt: new Date().toISOString(),
           })
         }
-        const budget = input.budgetUsd ?? 20
+        const hasExplicitBudget = typeof input.budgetUsd === "number" && Number.isFinite(input.budgetUsd)
+        if (hasExplicitBudget && input.budgetUsd < 0) return { content: "refused: budgetUsd must be non-negative" }
+        let budget = hasExplicitBudget ? input.budgetUsd : null
         const costsFile = join(run, "costs.json")
         const callSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
         await withFileLock(costsFile, async () => {
@@ -1120,7 +1127,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               sessionId,
               rootSessionIds: callSession ? [callSession] : [],
               budgetUsd: budget,
-              budgetSource: input.budgetSource ? clean(input.budgetSource, 32) : "default",
+              budgetSource: input.budgetSource ? clean(input.budgetSource, 32) : hasExplicitBudget ? "manual" : "unspecified",
               spentUsd: 0,
               byTask: nullMap(),
               byTaskTokens: nullMap(),
@@ -1133,10 +1140,15 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               const currentRoots = Array.isArray(existing.rootSessionIds) ? existing.rootSessionIds : []
               if (!currentRoots.includes(callSession)) existing.rootSessionIds = [...currentRoots, callSession]
             }
-            if (existing.budgetUsd !== budget || (input.budgetSource && existing.budgetSource !== clean(input.budgetSource, 32))) {
+            if (hasExplicitBudget) {
               existing.budgetUsd = budget
-              if (input.budgetSource) existing.budgetSource = clean(input.budgetSource, 32)
+              if (!input.budgetSource) existing.budgetSource = "manual"
+            } else if (existing.budgetSource === "default") {
+              existing.budgetUsd = null
+              existing.budgetSource = "unspecified"
             }
+            if (!hasExplicitBudget && typeof existing.budgetUsd === "number") budget = existing.budgetUsd
+            if (input.budgetSource) existing.budgetSource = clean(input.budgetSource, 32)
             existing.updatedAt = new Date().toISOString()
             writeJson(costsFile, existing)
           }
@@ -1157,8 +1169,11 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         if (input.budgetSource !== "credits" && (await isConsoleMcpConnected(ctx)) && (await usesOpencodeModel(ctx, context?.sessionID))) {
           creditWarning = "\n⚠ opencode/ models + opencode_console connected — run teamwork_budget and derive budgetUsd from credits before dispatching."
         }
+        const budgetLine = budget === null
+          ? "Budget cap: not configured"
+          : `Budget: $${budget} (source: ${input.budgetSource ? clean(input.budgetSource, 32) : "manual"})`
         return {
-          content: `Planned ${tasks.length} task(s).\nSESSION_ID: ${sessionId}\nRun dir: ${run}\nBudget: $${budget} (source: ${input.budgetSource ? clean(input.budgetSource, 32) : "default"})\nplan.dag.json + state.json + costs.json written.${creditWarning}`,
+          content: `Planned ${tasks.length} task(s).\nSESSION_ID: ${sessionId}\nRun dir: ${run}\n${budgetLine}\nplan.dag.json + state.json + costs.json written.${creditWarning}`,
         }
       },
     })
@@ -1373,7 +1388,8 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           costs.byTaskTokens = nullMap(costs.byTaskTokens)
           costs.byAgent = nullMap(costs.byAgent)
           costs.manualBySession = nullMap(costs.manualBySession)
-          const budget = costs.budgetUsd ?? 20
+          const budget = typeof costs.budgetUsd === "number" && Number.isFinite(costs.budgetUsd) ? costs.budgetUsd : null
+          const budgetLabel = budget === null ? "Budget cap: not configured" : "Budget: $" + budget
           const state = readJson<any>(join(run, "state.json"), undefined)
           const sessionToTask = new Map<string, string>()
           for (const [sessionID, attribution] of Object.entries(state?.sessionAttribution ?? {})) {
@@ -1512,23 +1528,23 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               recordManual(input.addUsd)
               source = "manual (client unavailable)"
             } else {
-              return { content: "Budget: $" + budget + " · spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; budget gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
+              return { content: budgetLabel + " - spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; cost visibility gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
             }
           } else if (typeof input?.addUsd === "number" && Number.isFinite(input.addUsd)) {
             if (input.addUsd < 0) return { content: "Error: addUsd must be non-negative" }
             recordManual(input.addUsd)
             source = "manual (client unavailable)"
           } else {
-            return { content: "Budget: $" + budget + " · spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; budget gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
+            return { content: budgetLabel + " - spent: UNKNOWN (last known $" + (Number(costs.spentUsd) || 0) + "); usage readback unavailable; cost visibility gate blocked.", status: "UNKNOWN", shouldHalt: true, pct: null }
           }
 
-          const pct = budget ? Math.floor((costs.spentUsd / budget) * 100) : 0
-          const warn = pct >= 80 ? `\n⚠ ${pct}% of budget used — halt non-essential workers and ask the user.` : ""
+          const pct = budget !== null && budget > 0 ? Math.floor((costs.spentUsd / budget) * 100) : null
+          const warn = pct !== null && pct >= 80 ? `\n${pct}% of explicit budget used - halt non-essential workers and ask the user.` : ""
           // SEC-3: the bucket key is echoed to the caller, so it is sanitised too.
           const taskBreakdown = Object.entries(costs.byTask).map(([k, v]) => `    ${clean(k, 64)}: $${v}`).join("\n")
           return {
-            content: `Budget: $${budget} · spent: $${costs.spentUsd} (${pct}%)${warn}${taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""}\n(source: ${source})`,
-            shouldHalt: pct >= 80,
+            content: `${budgetLabel} - spent: $${costs.spentUsd}${pct === null ? "" : ` (${pct}%)`}${warn}${taskBreakdown ? `\nPer-task:\n${taskBreakdown}` : ""}\n(source: ${source})`,
+            shouldHalt: pct !== null && pct >= 80,
             pct,
           }
         })
@@ -1538,7 +1554,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
     editor.add({
       name: "budget",
       description:
-        "Preflight the run budget BEFORE teamwork_plan. Detects whether the session uses opencode/ (managed) models and whether the opencode_console MCP is connected. When both hold, tells the caller to fetch credits via opencode_console_get_usage and pass a full/partial budgetUsd to teamwork_plan. Otherwise, use the default budget.",
+        "Preflight the run budget BEFORE teamwork_plan. If console-credit budgeting applies, derive an explicit budget from credits and user choice. Otherwise no default cap is configured; omit budgetUsd unless an approved numeric budget exists. Actual spend is still tracked.",
       input: { type: "object", properties: {}, additionalProperties: false },
       execute: async (_input: any, context: any) => {
         const consoleOnline = await isConsoleMcpConnected(ctx)
@@ -1557,7 +1573,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           }
         }
         return {
-          content: `Budget preflight: console-credit budgeting does not apply (consoleOnline=${consoleOnline}, opencodeModel=${opencodeModel}). Use the default budget.`,
+          content: `Budget preflight: console-credit budgeting does not apply (consoleOnline=${consoleOnline}, opencodeModel=${opencodeModel}). No default budget cap is configured; omit budgetUsd unless an explicit approved budget exists. Actual spend will still be tracked.`,
           applyCredits: false,
         }
       },
@@ -1592,7 +1608,7 @@ export async function registerTeamworkTools(ctx: any, root: string) {
         type: "object",
         properties: {
           sessionId: { type: "string", description: "Teamwork session id (defaults to active run)." },
-          maxConcurrentWorkers: { type: "number", description: "Optional capacity change (1–8). Raising above 5 requires five live worker sessions verified from OpenCode session readback." },
+          maxConcurrentWorkers: { type: "number", description: "Worker pool cap, 1-8; defaults to 5. Raising above 5 requires explicit user authorization and live session readback; never exceed the active project/user cap." },
         },
         additionalProperties: false,
       },
