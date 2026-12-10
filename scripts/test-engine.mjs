@@ -305,12 +305,12 @@ try {
   const securityCheckIds = ["filesystem-write-boundary", "shell-command-boundary", "network-boundary", "worktree-path-boundary", "permission-hook"]
   const securityEvidenceDir = join(testDir, ".opencode", "teamwork", "20261018-000000-test", "verify", "security-evidence")
   mkdirSync(securityEvidenceDir, { recursive: true })
-  const makeSecurityCheck = (id, status) => {
+  const makeSecurityCheck = (id, status, extra = {}) => {
     const proof = { checkId: id, status, method: "automated-fixture", result: status, exitCode: status === "PASS" ? 0 : 1, observedAt: new Date().toISOString() }
     const bytes = JSON.stringify(proof, null, 2) + "\n"
     const file = join(securityEvidenceDir, id + ".json")
     writeFileSync(file, bytes)
-    return { id, status, required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
+    return { id, status, required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") }, ...extra }
   }
   const securityChecks = securityCheckIds.map((id) => makeSecurityCheck(id, "PASS"))
 
@@ -357,6 +357,32 @@ try {
       console.log("- junction negative test unavailable on this Windows policy; path guard remains covered by leaf/path tests")
     }
     rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+
+  // Step 8b: The five mandatory check IDs form a fail-closed PASS floor. A mandatory
+  // check reported UNSUPPORTED must derive FAIL even when the caller asserts
+  // required:false, and a mandatory id cannot be smuggled out by an extra check id.
+  {
+    const floorRes = await registeredTools.security_audit.execute({
+      sessionId: "20261018-000000-test",
+      findings: [],
+      checks: securityCheckIds.map((id, i) => (i === 0 ? makeSecurityCheck(id, "UNSUPPORTED", { required: false }) : makeSecurityCheck(id, "PASS"))),
+    }, { sessionID: "security-auditor:20261018-000000-test:round1" })
+    assert.notStrictEqual(floorRes.status, "PASS", "a required:false downgrade attempt must never produce PASS")
+    assert.strictEqual(floorRes.status, "FAIL", "a mandatory check reported UNSUPPORTED with required:false must derive FAIL")
+    const floorReport = JSON.parse(readFileSync(floorRes.reportPath, "utf8"))
+    assert(floorReport.checkSummary.requiredUnsupported.includes("filesystem-write-boundary"), "the downgraded mandatory check id must be named in requiredUnsupported")
+    assert.strictEqual(floorReport.checks.find((c) => c.id === "filesystem-write-boundary").required, true, "recorded required flag must stay true for mandatory ids")
+    const smuggleRes = await registeredTools.security_audit.execute({
+      sessionId: "20261018-000000-test",
+      findings: [],
+      checks: [...securityCheckIds.slice(0, 4).map((id) => makeSecurityCheck(id, "PASS")), makeSecurityCheck("permission-hook-bypass", "PASS")],
+    }, { sessionID: "security-auditor:20261018-000000-test:round1" })
+    assert.strictEqual(smuggleRes.status, "FAIL", "replacing a mandatory id with an extra check id must derive FAIL (missing + unknown)")
+    const smuggleReport = JSON.parse(readFileSync(smuggleRes.reportPath, "utf8"))
+    assert(smuggleReport.checkSummary.missing.includes("permission-hook"), "the omitted mandatory id must be reported missing")
+    assert(smuggleReport.checkSummary.unknown.includes("permission-hook-bypass"), "the smuggled extra id must be reported unknown")
+    console.log("✓ mandatory audit PASS floor verified (UNSUPPORTED + required:false derives FAIL; smuggling refused)")
   }
 
   // Step 9: A passing unbound legacy report still cannot authorize a merge
@@ -942,6 +968,172 @@ try {
     const raw = readFileSync(file, "utf8")
     for (const line of raw.split("\n").filter(Boolean)) assert.doesNotThrow(() => JSON.parse(line))
     console.log("✓ caller-supplied agent spoofing is rejected before events.jsonl is changed (mock session registry)")
+  }
+
+  // ==========================================
+  // Part 6h: N0N-171 regression probes — next↔task_update interleaving (CAS),
+  // audit stale-write vs fresh transition, git-unavailable fail-closed worker_done.
+  // ==========================================
+
+  // --- 6h-a: teamwork_next must refuse a stale write when a task_update completes
+  // inside its worker-session readback window (writeStateIfUnchanged CAS →
+  // RETRY_STATE_CHANGED), and worker status, executionReceipt and session
+  // attribution must survive the refusal.
+  {
+    const RUN = "20261018-000000-race1"
+    const root = mkdtempSync(join(testDir, "race-"))
+    const WORKER_SES = "worker:" + RUN + ":T2:r1"
+    let releaseReadback
+    const readbackGate = new Promise((resolve) => { releaseReadback = resolve })
+    let armReadbackPark = false
+    const tools = {}
+    await registerTeamworkTools(
+      {
+        tool: { transform: async (cb) => cb({ namespace: () => {}, add: (tool) => { tools[tool.name] = tool } }) },
+        session: { get: async ({ sessionID }) => {
+          // Deterministic gate: teamwork_next parks here inside its worker-session
+          // readback loop exactly once, while armed.
+          if (armReadbackPark && sessionID === WORKER_SES) {
+            armReadbackPark = false
+            await readbackGate
+          }
+          return testAgentForSession(sessionID)
+        } },
+      },
+      root,
+    )
+    installTestTaskUpdate(tools, root)
+    await tools.plan.execute({ sessionId: RUN, topology: "distributed-coding", tasks: [{ id: "T1" }, { id: "T2", dependsOn: ["T1"] }] }, { sessionID: ROOT_SES })
+    await tools.task_update.execute({ sessionId: RUN, taskId: "T1", status: "worker_active" }, {})
+    await tools.task_update.execute({ sessionId: RUN, taskId: "T1", status: "worker_done" }, {})
+    await tools.task_update.execute({ sessionId: RUN, taskId: "T1", status: "verifier_active" }, {})
+    await tools.task_update.execute({ sessionId: RUN, taskId: "T1", status: "verified_pass", verification: { status: "PASS", passedChecks: 5, totalChecks: 5 } }, {})
+    await tools.task_update.execute({ sessionId: RUN, taskId: "T2", status: "worker_active", round: 1 }, { sessionID: WORKER_SES })
+    armReadbackPark = true
+    const nextP = tools.next.execute({ sessionId: RUN }, {})
+    const doneP = tools.task_update.execute({ sessionId: RUN, taskId: "T2", status: "worker_done" }, { sessionID: WORKER_SES })
+    const doneRes = await doneP
+    assert(doneRes.content.startsWith("Task T2 updated: status=worker_done"), "task_update(worker_done) must complete inside next's readback window: " + doneRes.content)
+    releaseReadback()
+    const raceNext = await nextP
+    assert.strictEqual(raceNext.status, "RETRY_STATE_CHANGED", "next must refuse a stale write when state changed during its readback window")
+    assert(raceNext.content.includes("no stale write was made"), "the refusal must say no stale write was made")
+    const raceState = JSON.parse(readFileSync(runFile(root, RUN, "state.json"), "utf8"))
+    assert.strictEqual(raceState.tasks.T2.status, "worker_done", "worker status must survive the refused stale write")
+    assert(raceState.tasks.T2.executionReceipt?.commitSha, "executionReceipt must survive the refused stale write")
+    assert.strictEqual(raceState.sessionAttribution[WORKER_SES]?.taskId, "T2", "session attribution must survive the refused stale write")
+    // The refusal is recoverable: a sequential retry recomputes and writes the phase.
+    const retryNext = await tools.next.execute({ sessionId: RUN }, {})
+    assert.strictEqual(retryNext.status, "READY_FOR_TASK_AUDIT", "a sequential retry after the refusal must succeed")
+    assert.strictEqual(JSON.parse(readFileSync(runFile(root, RUN, "state.json"), "utf8")).phase, "TASK_AUDIT", "the retried next must record the recomputed phase")
+    console.log("✓ next↔task_update interleaving: stale write refused with RETRY_STATE_CHANGED; worker status, receipt and attribution survive")
+  }
+
+  // --- 6h-b: a task transition that lands while a security audit is recording must
+  // survive the audit's locked state write (both orderings), and the phase must
+  // reflect the audit result.
+  {
+    const mkAuditRaceFixture = async (runId, sessionGet) => {
+      const root = mkdtempSync(join(testDir, "audit-race-"))
+      const tools = {}
+      await registerTeamworkTools(
+        {
+          tool: { transform: async (cb) => cb({ namespace: () => {}, add: (tool) => { tools[tool.name] = tool } }) },
+          session: { get: sessionGet },
+        },
+        root,
+      )
+      await tools.plan.execute({ sessionId: runId, topology: "small-focused", tasks: [{ id: "one" }] }, { sessionID: ROOT_SES })
+      const evidenceDir = join(root, ".opencode", "teamwork", runId, "verify", "security-evidence")
+      mkdirSync(evidenceDir, { recursive: true })
+      const passChecks = securityCheckIds.map((id) => {
+        const proof = { checkId: id, status: "PASS", method: "automated-fixture", result: "PASS", exitCode: 0, observedAt: new Date().toISOString() }
+        const bytes = JSON.stringify(proof, null, 2) + "\n"
+        writeFileSync(join(evidenceDir, id + ".json"), bytes)
+        return { id, status: "PASS", required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
+      })
+      const failAuditInput = { sessionId: runId, findings: [{ id: "SEC-RACE", severity: "Critical", description: "race fixture critical finding", location: "fixture.js:1" }], checks: passChecks }
+      const auditorSession = "security-auditor:" + runId + ":round1"
+      return { root, tools, failAuditInput, auditorSession }
+    }
+
+    // Ordering 1 (deterministic dangerous window): the transition holds the state
+    // lock (parked in its authenticated session readback, which the reducer reads
+    // INSIDE its state lock) while the audit snapshots the pre-transition state and
+    // blocks on the contended lock. The audit's fresh-read write must preserve the
+    // transition that lands before its locked write.
+    {
+      const RUN = "20261018-000000-auditrace1"
+      const TRANS_SES = "worker:" + RUN + ":one:r1"
+      let releaseTransition
+      const transitionGate = new Promise((resolve) => { releaseTransition = resolve })
+      let armTransitionPark = false
+      const f = await mkAuditRaceFixture(RUN, async ({ sessionID }) => {
+        if (armTransitionPark && sessionID === TRANS_SES) {
+          armTransitionPark = false
+          await transitionGate
+        }
+        return testAgentForSession(sessionID)
+      })
+      armTransitionPark = true
+      const transP = f.tools.task_update.execute({ sessionId: RUN, taskId: "one", status: "worker_active", round: 1 }, { sessionID: TRANS_SES })
+      const auditP = f.tools.security_audit.execute({ ...f.failAuditInput, sessionId: RUN }, { sessionID: f.auditorSession })
+      // Let the audit snapshot the pre-transition state and reach the contended
+      // lock (bounded well below the reducer's 2s session-readback timeout).
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      releaseTransition()
+      const [transRes, auditRes] = await Promise.all([transP, auditP])
+      assert(transRes.content.startsWith("Task one updated: status=worker_active"), "the parked transition must complete: " + transRes.content)
+      assert.strictEqual(auditRes.status, "FAIL", "the concurrent audit must derive FAIL from its critical finding")
+      const st = JSON.parse(readFileSync(runFile(f.root, RUN, "state.json"), "utf8"))
+      assert.strictEqual(st.tasks.one.status, "worker_active", "a transition that landed before the audit's locked write must not be rolled back")
+      assert.strictEqual(st.phase, "BLOCKED_BY_SECURITY", "the phase must reflect the audit FAIL result")
+      assert.strictEqual(st.sessionAttribution[TRANS_SES]?.taskId, "one", "session attribution must survive the audit's write")
+      console.log("✓ audit stale-write (transition first): fresh transition survives the audit's locked write; phase reflects FAIL")
+    }
+
+    // Ordering 2: the audit FAIL records first, then the transition lands; the
+    // transition must be accepted and must not roll the security-blocked phase back.
+    {
+      const RUN = "20261018-000000-auditrace2"
+      const TRANS_SES = "worker:" + RUN + ":one:r1"
+      const f = await mkAuditRaceFixture(RUN, async ({ sessionID }) => testAgentForSession(sessionID))
+      const auditRes = await f.tools.security_audit.execute({ ...f.failAuditInput, sessionId: RUN }, { sessionID: f.auditorSession })
+      assert.strictEqual(auditRes.status, "FAIL")
+      assert.strictEqual(JSON.parse(readFileSync(runFile(f.root, RUN, "state.json"), "utf8")).phase, "BLOCKED_BY_SECURITY")
+      await f.tools.task_update.execute({ sessionId: RUN, taskId: "one", status: "worker_active", round: 1 }, { sessionID: TRANS_SES })
+      const st = JSON.parse(readFileSync(runFile(f.root, RUN, "state.json"), "utf8"))
+      assert.strictEqual(st.tasks.one.status, "worker_active", "the transition landing after the audit must be accepted")
+      assert.strictEqual(st.phase, "BLOCKED_BY_SECURITY", "a fresh task transition must not roll back the security-blocked phase")
+      console.log("✓ audit stale-write (audit first): later transition survives and the phase stays security-blocked")
+    }
+  }
+
+  // --- 6h-c: worker_done fails closed when the project root is not a Git
+  // repository; state.json must stay byte-identical after the refusal.
+  {
+    const RUN = "20261018-000000-nogit"
+    const nogitRoot = mkdtempSync(join(tmpdir(), "teamwork-nogit-")) // deliberately NOT git-init'd
+    const nogitTools = {}
+    await registerTeamworkTools(
+      {
+        tool: { transform: async (cb) => cb({ namespace: () => {}, add: (tool) => { nogitTools[tool.name] = tool } }) },
+        session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
+      },
+      nogitRoot,
+    )
+    // No installTestTaskUpdate here: the real reducer must run its own git chain.
+    await nogitTools.plan.execute({ sessionId: RUN, topology: "small-focused", tasks: [{ id: "A" }] }, { sessionID: ROOT_SES })
+    const workerSession = "worker:" + RUN + ":A:r1"
+    await nogitTools.task_update.execute({ sessionId: RUN, taskId: "A", status: "worker_active", round: 1 }, { sessionID: workerSession })
+    const stateFile = join(nogitRoot, ".opencode", "teamwork", RUN, "state.json")
+    const before = readFileSync(stateFile, "utf8")
+    const bad = await nogitTools.task_update.execute({ sessionId: RUN, taskId: "A", status: "worker_done", round: 1, executionReceipt: { branch: "teamwork/" + RUN + "-A", commitSha: "a".repeat(40), summary: "fixture summary", checks: [{ name: "fixture", command: "true", exitCode: 0 }], artifacts: ["summary.md"] } }, { sessionID: workerSession })
+    assert(bad.content.startsWith("Error:"), "worker_done in a non-Git root must be refused: " + bad.content)
+    assert(/unable to verify the project Git root|not a Git repository/.test(bad.content), "the refusal must name the unverifiable Git root: " + bad.content)
+    assert.strictEqual(readFileSync(stateFile, "utf8"), before, "state.json must stay byte-identical after the git-root refusal")
+    rmSync(nogitRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    console.log("✓ git-unavailable worker_done fails closed: refusal + byte-identical state (non-git root)")
   }
 } finally {
   rmSync(testDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
