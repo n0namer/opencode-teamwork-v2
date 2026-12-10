@@ -100,6 +100,13 @@ if (plugin.includes(".teamwork-runs")) fail(pluginFile, "old artifact root")
 if (plugin.includes("maxConcurrentWorkers: 8") || plugin.includes("$20") || plugin.includes("default $20")) {
   fail(pluginFile, "command template contains an unauthorized worker-cap escalation or invented default USD budget")
 }
+for (const legacy of ["team-orchestrate", "team-propose", "team-falsify", "team-synthesize", "team-review"]) {
+  if (plugin.includes(`name: "${legacy}"`)) fail(pluginFile, `legacy V1 command ${legacy} must not be registered`)
+}
+const orchestratorCompat = read(join(agentsDir, "orchestrator.md"))
+if (!orchestratorCompat.includes("Teamwork V2 compatibility entrypoint") || !orchestratorCompat.includes("@team/sentinel")) {
+  fail(join(agentsDir, "orchestrator.md"), "legacy orchestrator must delegate to Teamwork V2 Sentinel")
+}
 const argCount = (plugin.match(/\$ARGUMENTS/g) || []).length
 const cmdCount = (plugin.match(/name:\s*"/g) || []).length
 if (argCount < 1) fail(pluginFile, "no $ARGUMENTS substitution found")
