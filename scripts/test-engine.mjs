@@ -377,6 +377,53 @@ try {
 
   console.log("✓ DAG engine, dynamic pitfall injection & security gate verified")
 
+  // F-2: two concurrent FAIL security audits must not interleave or tear
+  // critical/high pitfalls.md lines. The appends are serialized under
+  // withFileLock keyed by the pitfalls.md path (fresh isolated run so the
+  // main flow's later assertions are untouched).
+  {
+    const RUN = "20261018-000000-concurrent-fails"
+    await registeredTools.plan.execute({ sessionId: RUN, topology: "small-focused", tasks: [{ id: "one" }] }, { sessionID: "sentinel:" + RUN })
+    const runDir = join(testDir, ".opencode", "teamwork", RUN)
+    const evidenceDir = join(runDir, "verify", "security-evidence")
+    mkdirSync(evidenceDir, { recursive: true })
+    const makeCheckForRun = (id, status) => {
+      const proof = { checkId: id, status, method: "automated-fixture", result: status, exitCode: status === "PASS" ? 0 : 1, observedAt: new Date().toISOString() }
+      const bytes = JSON.stringify(proof, null, 2) + "\n"
+      writeFileSync(join(evidenceDir, id + ".json"), bytes)
+      return { id, status, required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
+    }
+    const checksForRun = securityCheckIds.map((id) => makeCheckForRun(id, "PASS"))
+    const findingsFor = (tag) => [1, 2, 3].map((n) => ({ id: "F2-" + tag + "-" + n, severity: "critical", description: "F2 issue " + tag + "-" + n + ": concurrent append must stay contiguous", location: tag.toLowerCase() + ".js:" + n }))
+    const toLine = (f) => "- [security] " + String(f.severity).toUpperCase() + ": " + f.description + " at " + f.location
+    const findingsA = findingsFor("A")
+    const findingsB = findingsFor("B")
+    const [resA, resB] = await Promise.all([
+      registeredTools.security_audit.execute({ sessionId: RUN, findings: findingsA, checks: checksForRun, summary: "concurrent audit A" }, { sessionID: "security-auditor:" + RUN + ":round1" }),
+      registeredTools.security_audit.execute({ sessionId: RUN, findings: findingsB, checks: checksForRun, summary: "concurrent audit B" }, { sessionID: "security-auditor:" + RUN + ":round2" }),
+    ])
+    assert.strictEqual(resA.status, "FAIL", "concurrent audit A must derive FAIL from its critical findings")
+    assert.strictEqual(resB.status, "FAIL", "concurrent audit B must derive FAIL from its critical findings")
+    const pitfalls = readFileSync(join(runDir, "pitfalls.md"), "utf8")
+    const securityLines = pitfalls.split("\n").filter((l) => l.startsWith("- [security] "))
+    assert.strictEqual(securityLines.length, 6, "exactly 6 security lines must be appended (3 per concurrent audit)")
+    assert(securityLines.every((l) => /^- \[security\] CRITICAL: /.test(l)), "every appended security line must be a CRITICAL line")
+    assert(pitfalls.endsWith("\n"), "pitfalls.md must end with a newline (no torn last line)")
+    const linesA = findingsA.map(toLine)
+    const linesB = findingsB.map(toLine)
+    for (const expected of [...linesA, ...linesB]) {
+      const hits = securityLines.map((l, i) => (l === expected ? i : -1)).filter((i) => i >= 0)
+      assert.strictEqual(hits.length, 1, "expected security line must appear exactly once, unglued and uncorrupted: " + JSON.stringify(expected))
+    }
+    const idxA = linesA.map((s) => securityLines.indexOf(s))
+    const idxB = linesB.map((s) => securityLines.indexOf(s))
+    const contiguous = (idx) => idx[1] === idx[0] + 1 && idx[2] === idx[1] + 1
+    assert(contiguous(idxA), "audit A's 3 lines must form one contiguous block in findings order (got " + JSON.stringify(idxA) + ")")
+    assert(contiguous(idxB), "audit B's 3 lines must form one contiguous block in findings order (got " + JSON.stringify(idxB) + ")")
+    assert.strictEqual(new Set([...idxA, ...idxB]).size, 6, "the two blocks must not overlap (either audit order is acceptable)")
+    console.log("✓ concurrent FAIL audits serialize critical/high pitfalls.md appends (no interleaving, tearing or mixing)")
+  }
+
   // Execution receipts must match the actual task branch tip in a Git repository.
   {
     const receiptRoot = mkdtempSync(join(testDir, "receipt-git-"))

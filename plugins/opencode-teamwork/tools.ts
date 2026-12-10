@@ -2310,12 +2310,22 @@ export async function registerTeamworkTools(ctx: any, root: string) {
               Object.assign(state, latest)
             })
           } else if (status === "FAIL") {
-            for (const f of findings) {
-              if (["critical", "high"].includes(String(f.severity).toLowerCase())) {
-                const line = "- [security] " + clean(f.severity, 16).toUpperCase() + ": " + clean(f.description, 160) + (f.location ? " at " + clean(f.location, 64) : "") + "\n"
-                appendFileSync(join(run, "pitfalls.md"), line)
-              }
-            }
+            // Critical/high findings must land in pitfalls.md under the same
+            // lock discipline as the state mutation below: concurrent FAIL
+            // audits must not interleave or tear pitfalls.md lines.
+            const pitfallsFile = join(run, "pitfalls.md")
+            const securityLines = findings
+              .filter((f: any) => ["critical", "high"].includes(String(f.severity).toLowerCase()))
+              .map((f: any) => "- [security] " + clean(f.severity, 16).toUpperCase() + ": " + clean(f.description, 160) + (f.location ? " at " + clean(f.location, 64) : "") + "\n")
+            await withFileLock(pitfallsFile, async () => {
+              if (!securityLines.length) return
+              refuseSymlink(pitfallsFile)
+              // Fresh read inside the lock: the batch lands after the latest
+              // on-disk content, and a missing trailing newline (torn line
+              // from an interrupted write) is repaired before appending.
+              const current = existsSync(pitfallsFile) ? readFileSync(pitfallsFile, "utf8") : ""
+              appendFileSync(pitfallsFile, (current && !current.endsWith("\n") ? "\n" : "") + securityLines.join(""))
+            })
             await withFileLock(stateFile, async () => {
               const latest = readJson<any>(stateFile, undefined)
               if (!latest) return
