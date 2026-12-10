@@ -1,6 +1,6 @@
 ---
 description: "Sentinel / coordinator. Loads a spec, coordinates the DAG, verifies receipts, and integrates only through the secure task-audit and final-merge gates."
-mode: primary
+mode: all
 model: plusvibe/z-ai/glm-5.3-flash
 color: "#a855f7"
 permissions:

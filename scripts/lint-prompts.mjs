@@ -60,6 +60,9 @@ for (const file of agents) {
   // Frontmatter
   const fm = text.match(/^---\n([\s\S]*?)\n---/)
   if (!fm) { fail(path, "missing frontmatter"); continue }
+  if (file === "sentinel.md" && !/^mode:\s*all\s*$/m.test(fm[1])) {
+    fail(path, "must use mode: all so BMad Loop can invoke Sentinel as a native child while retaining /teamwork primary mode")
+  }
   for (const key of ["description", "mode", "model"]) {
     if (!new RegExp(`^${key}:`, "m").test(fm[1])) fail(path, `frontmatter missing '${key}'`)
   }
