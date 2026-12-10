@@ -1,7 +1,7 @@
 import { registerTeamworkTools, registerTeamworkHooks, describeRun } from "../plugins/opencode-teamwork/tools.ts"
 import { listTeamworkRuns, inspectTeamworkRun, pruneTeamworkWorktrees } from "../lib/runs.mjs"
 import { currentModels, readRawModelMap, writeModelMap, installAgents, DEFAULT_MODELS } from "../lib/team.mjs"
-import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { execFileSync } from "node:child_process"
@@ -661,6 +661,174 @@ try {
     console.log("✓ authenticated worktree setup, SHA-scoped audit gates, task/final crash recovery, idempotent replay, and cleanup verified")
   } finally {
     rmSync(gitRepoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+
+  // F-1: security_audit(scope=task) must accept a plan-pinned task worktree.
+  // A plan may pin a task to an existing absolute Git worktree path outside the
+  // provisioned worktrees base (plan.dag.json tasks[].worktree, optionally with a
+  // branch override). The audit gate must inspect that exact worktree instead of
+  // refusing because the default provisioned worktree does not exist.
+  {
+    const pinnedRepoDir = mkdtempSync(join(tmpdir(), "teamwork-pinned-repo-"))
+    const pinnedWtDir = mkdtempSync(join(tmpdir(), "teamwork-pinned-wt-"))
+    try {
+      execFileSync("git", ["init"], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+      execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+      execFileSync("git", ["config", "user.name", "Test Runner"], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+      writeFileSync(join(pinnedRepoDir, "README.md"), "# Teamwork Pinned Worktree Test Repo\n")
+      execFileSync("git", ["add", "README.md"], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+      execFileSync("git", ["commit", "-m", "Initial commit"], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+      // A real Git worktree already exists outside the provisioned worktrees base.
+      const pinnedBranch = "integration/pinned-task"
+      execFileSync("git", ["worktree", "add", "-b", pinnedBranch, pinnedWtDir], { cwd: pinnedRepoDir, stdio: ["pipe", "pipe", "pipe"] })
+
+      const pinnedTools = {}
+      await registerTeamworkTools(
+        {
+          tool: { transform: async (cb) => { await cb({ namespace: () => {}, add: (tool) => { pinnedTools[tool.name] = tool } }) } },
+          session: { get: async ({ sessionID }) => testAgentForSession(sessionID) },
+        },
+        pinnedRepoDir,
+      )
+      installTestTaskUpdate(pinnedTools, pinnedRepoDir)
+
+      const pinnedRun = "20261018-000000-pinned"
+      const pinnedTask = "pinned-1"
+      const pinnedSentinel = "sentinel:" + pinnedRun
+      const pinnedWorker = "worker:" + pinnedRun + ":" + pinnedTask + ":r1"
+      const pinnedVerifier = "verifier:" + pinnedRun + ":" + pinnedTask + ":r1"
+      const pinnedAuditor = "security-auditor:" + pinnedRun + ":" + pinnedTask
+      const plannedPin = await pinnedTools.plan.execute({ sessionId: pinnedRun, topology: "small-focused", tasks: [{ id: pinnedTask, branch: pinnedBranch, worktree: pinnedWtDir }] })
+      assert(plannedPin.content.includes("Planned 1 task(s)"), "a plan pinning an existing worktree must be accepted")
+
+      const pinnedSentinelSetup = await pinnedTools.worktree.execute({ sessionId: pinnedRun, action: "setup", role: "sentinel" }, { sessionID: pinnedSentinel })
+      assert(pinnedSentinelSetup.worktreePath, "Sentinel worktree must be provisioned for the pinned-task merge")
+
+      // The worker/verifier lifecycle runs entirely inside the pinned worktree.
+      await pinnedTools.task_update.execute({ sessionId: pinnedRun, taskId: pinnedTask, status: "worker_active", round: 1, worktree: pinnedWtDir }, { sessionID: pinnedWorker })
+      writeFileSync(join(pinnedWtDir, "pinned.txt"), "pinned worktree change\n")
+      execFileSync("git", ["add", "pinned.txt"], { cwd: pinnedWtDir, stdio: ["pipe", "pipe", "pipe"] })
+      execFileSync("git", ["commit", "-m", "Pinned task change"], { cwd: pinnedWtDir, stdio: ["pipe", "pipe", "pipe"] })
+      const pinnedSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: pinnedWtDir, encoding: "utf8" }).trim()
+      await pinnedTools.task_update.execute({ sessionId: pinnedRun, taskId: pinnedTask, status: "worker_done", round: 1, executionReceipt: { branch: pinnedBranch, commitSha: pinnedSha, summary: "pinned implementation", checks: [{ name: "git diff check", command: "git diff --check", exitCode: 0 }], artifacts: ["pinned.txt"] } }, { sessionID: pinnedWorker })
+      await pinnedTools.task_update.execute({ sessionId: pinnedRun, taskId: pinnedTask, status: "verifier_active", round: 1 }, { sessionID: pinnedVerifier })
+      await pinnedTools.task_update.execute({ sessionId: pinnedRun, taskId: pinnedTask, status: "verified_pass", round: 1, verification: { status: "PASS", passedChecks: 1, totalChecks: 1, fatalFindings: [], commitSha: pinnedSha, round: 1, reportPath: "verify/report-pinned-1-round-1.json" } }, { sessionID: pinnedVerifier })
+
+      const pinnedNext = await pinnedTools.next.execute({ sessionId: pinnedRun })
+      assert.strictEqual(pinnedNext.status, "READY_FOR_TASK_AUDIT")
+      assert.strictEqual(pinnedNext.readyForTaskAudit[0].worktree, pinnedWtDir, "next must direct the auditor to the plan-pinned worktree")
+
+      // Precondition: no provisioned worktree exists for this task; the pinned
+      // worktree is the only checkout of the audited branch at this SHA.
+      const pinnedWorktreesBase = (process.env.TEAMWORK_WORKTREES_DIR || "").trim() || join(pinnedRepoDir, "..", ".teamwork-worktrees")
+      assert(!existsSync(join(pinnedWorktreesBase, pinnedRun, pinnedTask)), "precondition: a plan-pinned task has no provisioned worktree")
+
+      const pinnedEvidenceDir = join(pinnedRepoDir, ".opencode", "teamwork", pinnedRun, "verify", "security-evidence")
+      mkdirSync(pinnedEvidenceDir, { recursive: true })
+      const makePinnedCheck = (id) => {
+        const proof = { checkId: id, status: "PASS", method: "automated-fixture", result: "PASS", exitCode: 0, observedAt: new Date().toISOString() }
+        const bytes = JSON.stringify(proof, null, 2) + "\n"
+        writeFileSync(join(pinnedEvidenceDir, id + ".json"), bytes)
+        return { id, status: "PASS", required: true, evidence: { path: "verify/security-evidence/" + id + ".json", sha256: createHash("sha256").update(bytes).digest("hex") } }
+      }
+      const pinnedChecks = ["filesystem-write-boundary", "shell-command-boundary", "network-boundary", "worktree-path-boundary", "permission-hook"].map((id) => makePinnedCheck(id))
+      const pinnedAuditFile = join(pinnedRepoDir, ".opencode", "teamwork", pinnedRun, "verify", "security-audit-task-" + pinnedTask + ".json")
+
+      // Tampered pin paths must fail closed before any audit report is written.
+      const pinnedPlanFile = join(pinnedRepoDir, ".opencode", "teamwork", pinnedRun, "plan.dag.json")
+      const originalPinnedPlan = readFileSync(pinnedPlanFile, "utf8")
+      try {
+        const tamperPin = (worktree) => { const p = JSON.parse(originalPinnedPlan); p.tasks[0].worktree = worktree; writeFileSync(pinnedPlanFile, JSON.stringify(p, null, 2)) }
+        tamperPin("relative/pinned-path")
+        const relativePin = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+        assert(relativePin.content.startsWith("Error:") && relativePin.content.includes("absolute path"), "a relative pinned worktree path must fail closed")
+
+        // A pinned absolute path that does not exist must fail closed with the
+        // pinned-specific refusal (not the generic missing-provisioned-worktree error).
+        tamperPin(join(pinnedRepoDir, "missing-worktrees", pinnedTask))
+        const missingPin = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+        assert(missingPin.content.startsWith("Error:") && missingPin.content.includes("plan-pinned task worktree is missing"), "a nonexistent pinned worktree path must fail closed")
+
+        const linkDir = join(pinnedRepoDir, "..", "teamwork-pinned-link-" + Math.random().toString(16).slice(2, 8))
+        let linkCreated = false
+        try { symlinkSync(pinnedWtDir, linkDir, "dir"); linkCreated = true } catch {}
+        if (linkCreated) {
+          try {
+            tamperPin(linkDir)
+            const linkedPin = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+            assert(linkedPin.content.startsWith("Error:") && linkedPin.content.includes("symlink"), "a symlinked pinned worktree path must fail closed")
+            // A dangling symlink is still a symlinked leaf: the lstat guard must
+            // fire even though the link's target does not exist.
+            const danglingDir = linkDir + "-dangling"
+            let danglingCreated = false
+            try { symlinkSync(join(pinnedRepoDir, "no-such-pinned-target"), danglingDir, "dir"); danglingCreated = true } catch {}
+            if (danglingCreated) {
+              try {
+                tamperPin(danglingDir)
+                const danglingPin = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+                assert(danglingPin.content.startsWith("Error:") && danglingPin.content.includes("symlink"), "a dangling symlinked pinned worktree path must fail closed")
+              } finally { rmSync(danglingDir, { force: true, maxRetries: 5, retryDelay: 200 }) }
+            }
+          } finally { rmSync(linkDir, { force: true, maxRetries: 5, retryDelay: 200 }) }
+        } else {
+          console.log("- symlinked pinned-worktree negative tests unavailable on this platform; leaf symlink guard remains enforced in code")
+        }
+      } finally {
+        writeFileSync(pinnedPlanFile, originalPinnedPlan)
+      }
+      assert(!existsSync(pinnedAuditFile), "refused pinned-worktree audits must not write an audit report")
+
+      // A dirty pinned worktree (untracked stray file) must fail closed with the
+      // clean-tree refusal before any audit report is written.
+      writeFileSync(join(pinnedWtDir, "stray.txt"), "untracked dirt\n")
+      const dirtyPin = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+      assert(dirtyPin.content.startsWith("Error:") && dirtyPin.content.includes("security audit requires a clean audited worktree"), "a dirty pinned worktree must fail closed")
+      rmSync(join(pinnedWtDir, "stray.txt"), { force: true, maxRetries: 5, retryDelay: 200 })
+      assert(!existsSync(pinnedAuditFile), "refused dirty pinned-worktree audits must not write an audit report")
+
+      // The plan-pinned worktree itself is audited and authorizes the task merge.
+      const pinnedAudit = await pinnedTools.security_audit.execute({ sessionId: pinnedRun, scope: "task", taskId: pinnedTask, branch: pinnedBranch, commitSha: pinnedSha, findings: [], checks: pinnedChecks }, { sessionID: pinnedAuditor })
+      assert.strictEqual(pinnedAudit.status, "PASS", "security_audit(scope=task) must accept the plan-pinned task worktree")
+      const pinnedReport = JSON.parse(readFileSync(pinnedAuditFile, "utf8"))
+      assert.strictEqual(pinnedReport.branch, pinnedBranch)
+      assert.strictEqual(pinnedReport.commitSha, pinnedSha)
+      assert.strictEqual(JSON.parse(readFileSync(join(pinnedRepoDir, ".opencode", "teamwork", pinnedRun, "state.json"), "utf8")).phase, "TASK_MERGE", "an accepted pinned-task audit must advance the run to TASK_MERGE")
+      const pinnedMerge = await pinnedTools.worktree.execute({ sessionId: pinnedRun, action: "merge", taskId: pinnedTask }, { sessionID: pinnedSentinel })
+      assert(pinnedMerge.merged, "an audit accepted on the plan-pinned worktree must authorize the task merge")
+
+      // Unpinned regression: a task with no plan-pinned worktree and no branch
+      // override must still fail closed when the provisioned worktree was never
+      // created - the pre-fix refusal, before any report or phase advance.
+      const unpinnedRun = "20261018-000000-unpinned"
+      const unpinnedTask = "plain-1"
+      const unpinnedWorker = "worker:" + unpinnedRun + ":" + unpinnedTask + ":r1"
+      const unpinnedVerifier = "verifier:" + unpinnedRun + ":" + unpinnedTask + ":r1"
+      const unpinnedAuditor = "security-auditor:" + unpinnedRun + ":" + unpinnedTask
+      const plannedUnpinned = await pinnedTools.plan.execute({ sessionId: unpinnedRun, topology: "small-focused", tasks: [{ id: unpinnedTask }] })
+      assert(plannedUnpinned.content.includes("Planned 1 task(s)"), "a plain unpinned task plan must be accepted")
+      await pinnedTools.task_update.execute({ sessionId: unpinnedRun, taskId: unpinnedTask, status: "worker_active", round: 1 }, { sessionID: unpinnedWorker })
+      await pinnedTools.task_update.execute({ sessionId: unpinnedRun, taskId: unpinnedTask, status: "worker_done", round: 1 }, { sessionID: unpinnedWorker })
+      const unpinnedBranch = "teamwork/" + unpinnedRun + "-" + unpinnedTask
+      const unpinnedSha = execFileSync("git", ["rev-parse", "--verify", unpinnedBranch + "^{commit}"], { cwd: pinnedRepoDir, encoding: "utf8" }).trim()
+      await pinnedTools.task_update.execute({ sessionId: unpinnedRun, taskId: unpinnedTask, status: "verifier_active", round: 1 }, { sessionID: unpinnedVerifier })
+      await pinnedTools.task_update.execute({ sessionId: unpinnedRun, taskId: unpinnedTask, status: "verified_pass", round: 1, verification: { status: "PASS", passedChecks: 1, totalChecks: 1, fatalFindings: [], commitSha: unpinnedSha, round: 1, reportPath: "verify/report-" + unpinnedTask + "-round-1.json" } }, { sessionID: unpinnedVerifier })
+      const unpinnedAuditFile = join(pinnedRepoDir, ".opencode", "teamwork", unpinnedRun, "verify", "security-audit-task-" + unpinnedTask + ".json")
+      const unpinnedStateFile = join(pinnedRepoDir, ".opencode", "teamwork", unpinnedRun, "state.json")
+      const unpinnedPhaseBefore = JSON.parse(readFileSync(unpinnedStateFile, "utf8")).phase
+      const missingWorktreeAudit = await pinnedTools.security_audit.execute({ sessionId: unpinnedRun, scope: "task", taskId: unpinnedTask, branch: unpinnedBranch, commitSha: unpinnedSha, findings: [], checks: [] }, { sessionID: unpinnedAuditor })
+      assert.strictEqual(missingWorktreeAudit.content, "Error: audited task worktree is missing.", "an unpinned task without a provisioned worktree must fail closed with the pre-fix refusal")
+      assert(!existsSync(unpinnedAuditFile), "a refused unpinned-task audit must not write an audit report")
+      const unpinnedStateAfterRefusal = JSON.parse(readFileSync(unpinnedStateFile, "utf8"))
+      assert.strictEqual(unpinnedStateAfterRefusal.phase, unpinnedPhaseBefore, "a refused unpinned-task audit must not advance the run phase (no phase advance without an accepted audit)")
+      assert(unpinnedPhaseBefore !== "TASK_MERGE" && unpinnedPhaseBefore !== "DONE", "a refused unpinned-task audit must leave the run in a non-merge-authorized phase")
+      console.log("✓ unpinned-task audit without a provisioned worktree fails closed (F-1)")
+
+      console.log("✓ plan-pinned task worktree accepted by the task-scoped security audit (F-1)")
+    } finally {
+      try { rmSync(join((process.env.TEAMWORK_WORKTREES_DIR || "").trim() || join(pinnedRepoDir, "..", ".teamwork-worktrees"), "20261018-000000-pinned"), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
+      rmSync(pinnedWtDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+      rmSync(pinnedRepoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
   }
 
   // ==========================================

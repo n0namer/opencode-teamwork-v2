@@ -2187,7 +2187,21 @@ export async function registerTeamworkTools(ctx: any, root: string) {
           }
           const worktreesBaseResult = resolveWorktreesBase(root, process.env.TEAMWORK_WORKTREES_DIR)
           if (worktreesBaseResult.error) return { content: "Error: " + worktreesBaseResult.error }
-          const auditWorktree = join(worktreesBaseResult.base as string, basename(run), scope === "task" ? taskId as string : "sentinel")
+          // F-1: the plan may pin a task worktree at an existing absolute path
+          // (plan.dag.json tasks[].worktree). Audit that exact worktree instead of
+          // refusing because the default provisioned worktree does not exist.
+          let auditWorktree = join(worktreesBaseResult.base as string, basename(run), scope === "task" ? taskId as string : "sentinel")
+          if (scope === "task") {
+            const pinnedWorktree = typeof taskDef?.worktree === "string" ? taskDef.worktree.trim() : ""
+            if (pinnedWorktree) {
+              if (!isAbsolute(pinnedWorktree)) return { content: "Error: plan-pinned task worktree must be an absolute path." }
+              try {
+                if (lstatSync(pinnedWorktree).isSymbolicLink()) return { content: "Error: plan-pinned task worktree path is a symlink/junction." }
+              } catch { return { content: "Error: plan-pinned task worktree is missing." } }
+              if (!existsSync(pinnedWorktree)) return { content: "Error: plan-pinned task worktree is missing." }
+              auditWorktree = resolve(pinnedWorktree)
+            }
+          }
           if (!existsSync(auditWorktree)) return { content: "Error: audited " + scope + " worktree is missing." }
           try {
             const actualBranch = gitText(auditWorktree, ["branch", "--show-current"])
